@@ -1,0 +1,33 @@
+{
+  "name": "opencode-sub2api",
+  "version": "1.0.1",
+  "description": "OpenCode provider plugin for any Sub2API gateway: /connect with base URL + API key, live model discovery, reasoning effort variants, Responses API preference, automatic GPT image generation and context limits.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WuShFeng/opencode-sub2api.git"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-provider",
+    "provider",
+    "sub2api",
+    "openai-compatible",
+    "openai-responses",
+    "image-generation",
+    "gpt-image"
+  ],
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  }
+}

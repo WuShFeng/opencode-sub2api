@@ -29,5 +29,4 @@ npm install opencode-sub2api
 
 ## 可选配置
 
-- **速度选择器**：在 `opencode.jsonc` 中添加 `"experimental": { "model_speeds": true }`，即可在同一模型下切换速度。
 - **环境变量**：为 OpenCode 服务进程设置 `SUB2API_BASE_URL` 和 `SUB2API_API_KEY`，可跳过 `/connect`。

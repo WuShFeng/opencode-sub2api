@@ -319,9 +319,8 @@ export default Plugin.define({
       }
 
       if (listResult.status === "rejected" && manifest.size === 0) {
-        throw new Error(
-          `model discovery failed: ${errorMessage(listResult.reason)}; ${errorMessage(manifestResult.reason)}`,
-        )
+        const detail = manifestResult.status === "rejected" ? errorMessage(manifestResult.reason) : "empty Codex manifest"
+        throw new Error(`model discovery failed: ${errorMessage(listResult.reason)}; ${detail}`)
       }
       if (listResult.status === "fulfilled" && manifestResult.status === "rejected") {
         console.error(`[${PLUGIN_ID}] codex manifest unavailable, using default reasoning efforts:`, manifestResult.reason)
@@ -519,7 +518,7 @@ export default Plugin.define({
         const signature = JSON.stringify([
           baseURL,
           connection.type,
-          connection.id,
+          connection.type === "credential" ? connection.id : connection.name,
           apiKey,
           models.map((model) => [
             String(model.id),

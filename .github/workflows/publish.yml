@@ -16,21 +16,25 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "lts/*"
+          check-latest: true
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
 
+      - name: Use latest npm
+        run: npm install --global npm@latest --ignore-scripts --no-audit --no-fund
+
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Build
-        run: npm run build --if-present
+        run: npm run build
 
       - name: Bump version
         run: |
@@ -39,7 +43,7 @@ jobs:
           npm version patch -m "chore: release %s [skip ci]"
 
       - name: Publish to npm
-        run: npm publish --access public
+        run: npm publish --access public --ignore-scripts
 
       - name: Push version commit and tag
         run: git push --follow-tags

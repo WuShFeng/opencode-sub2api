@@ -8,13 +8,15 @@
     "type": "git",
     "url": "git+https://github.com/WuShFeng/opencode-sub2api.git"
   },
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build"
+  },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./dist/index.js"
   },
   "files": [
-    "src",
-    "README.md",
-    "LICENSE"
+    "dist"
   ],
   "keywords": [
     "opencode",
@@ -29,5 +31,10 @@
   ],
   "dependencies": {
     "@opencode/plugin": "latest"
+  },
+  "devDependencies": {
+    "@types/json-schema": "^7.0.15",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
   }
 }

@@ -15,6 +15,8 @@ const IMAGE_PACKAGE = "@opencode/ai/providers/openai-compatible/images"
 const ANTHROPIC_PACKAGE = "@opencode/ai/providers/anthropic-compatible"
 const GOOGLE_PACKAGE = "@opencode/ai/providers/google"
 const DEFAULT_IMAGE_MODELS = ["gpt-image-2"]
+const MODELS_DEV_PROVIDERS_URL = "https://models.dev/experimental/v2.0/providers"
+const MODELS_DEV_CACHE_MS = 600_000
 
 type Protocol = "responses" | "chat" | "anthropic" | "google"
 
@@ -43,12 +45,33 @@ type RemoteManifestModel = {
   context_window?: unknown
   max_context_window?: unknown
   input_modalities?: unknown
+  owned_by?: unknown
 }
 
 type ServiceTier = {
   id: string
   name?: string
 }
+
+type ModelDevProvider = {
+  models: Record<string, unknown>
+}
+
+type CachedModelDevProvider = {
+  timestamp: number
+  data: ModelDevProvider | undefined
+}
+
+type PriceParts = {
+  input: number
+  output: number
+  read: number
+  write: number
+}
+
+type ModelCost = Model.Info["cost"][number]
+
+const modelDevProviders = new Map<string, CachedModelDevProvider>()
 
 function parseBaseURL(input: unknown): string | undefined {
   if (typeof input !== "string") return undefined
@@ -217,6 +240,182 @@ function errorMessage(reason: unknown) {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
+function recordValue(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function priceNumber(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined
+  return value
+}
+
+function cacheWritePrice(value: unknown): number | undefined {
+  const direct = priceNumber(value)
+  if (direct !== undefined) return direct
+  const prices = recordValue(value)
+  if (!prices) return undefined
+  let result: number | undefined
+  for (const item of Object.values(prices)) {
+    const price = priceNumber(item)
+    if (price !== undefined && (result === undefined || price < result)) result = price
+  }
+  return result
+}
+
+function modelDevProviderIDs(id: string, ownedBy?: unknown) {
+  const result: string[] = []
+  if (typeof ownedBy === "string") {
+    const normalized = ownedBy
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+    if (normalized) result.push(normalized)
+  }
+  const name = id.toLowerCase()
+  if (/^(?:gpt-|chatgpt-|codex|o\d)/.test(name)) result.push("openai")
+  else if (name.includes("claude") || name.includes("anthropic")) result.push("anthropic")
+  else if (name.includes("gemini") || name.includes("gemma")) result.push("google")
+  return uniqueStrings(result)
+}
+
+async function loadModelDevProvider(providerID: string): Promise<ModelDevProvider | undefined> {
+  const now = Date.now()
+  const cached = modelDevProviders.get(providerID)
+  if (cached && now - cached.timestamp < MODELS_DEV_CACHE_MS) return cached.data
+  try {
+    const response = await fetch(`${MODELS_DEV_PROVIDERS_URL}/${encodeURIComponent(providerID)}.json`, {
+      headers: { Accept: "application/json", "User-Agent": "opencode-sub2api" },
+      signal: AbortSignal.timeout(10_000),
+    })
+    if (!response.ok) {
+      modelDevProviders.set(providerID, { timestamp: now, data: undefined })
+      return undefined
+    }
+    const body = recordValue(await response.json())
+    const models = recordValue(body?.models)
+    const data = models ? { models } : undefined
+    modelDevProviders.set(providerID, { timestamp: now, data })
+    return data
+  } catch {
+    modelDevProviders.set(providerID, { timestamp: now, data: undefined })
+    return undefined
+  }
+}
+
+function serviceTierFactor(cost: unknown, serviceTier: string | undefined) {
+  if (!serviceTier) return 1
+  const rules = recordValue(cost)?.multipliers
+  if (!Array.isArray(rules)) return 1
+  const today = new Date().toISOString().slice(0, 10)
+  let factor = 1
+  for (const rawRule of rules) {
+    const rule = recordValue(rawRule)
+    const when = recordValue(rule?.when)
+    if (!rule || !when) continue
+    if (Object.keys(when).some((key) => key !== "service_tier" && key !== "date")) continue
+    const tier = recordValue(when.service_tier)
+    if (!tier || tier.equals !== serviceTier) continue
+    const date = recordValue(when.date)
+    if (date) {
+      if (typeof date.lt === "string" && !(today < date.lt)) continue
+      if (typeof date.gte === "string" && !(today >= date.gte)) continue
+    }
+    const ruleFactor = priceNumber(recordValue(rule.factor)?.text)
+    if (ruleFactor !== undefined) factor *= ruleFactor
+  }
+  return factor
+}
+
+function modelDevCosts(rawCost: unknown, rateMultiplier: number, serviceTier?: string): Model.Info["cost"] {
+  const cost = recordValue(rawCost)
+  const text = recordValue(cost?.text)
+  const input = recordValue(text?.input)
+  const output = recordValue(text?.output)
+  if (!input || !output) return []
+  const inputPrice = priceNumber(input.price)
+  const outputPrice = priceNumber(output.price)
+  if (inputPrice === undefined || outputPrice === undefined) return []
+  const cache = recordValue(input.cache)
+  const base: PriceParts = {
+    input: inputPrice,
+    output: outputPrice,
+    read: priceNumber(cache?.read) ?? 0,
+    write: cacheWritePrice(cache?.write) ?? 0,
+  }
+  const tiers = new Map<number, Partial<PriceParts>>()
+  const mergeTier = (size: number, patch: Partial<PriceParts>) => {
+    const current = tiers.get(size) ?? {}
+    tiers.set(size, {
+      ...current,
+      ...(patch.input !== undefined ? { input: patch.input } : {}),
+      ...(patch.output !== undefined ? { output: patch.output } : {}),
+      ...(patch.read !== undefined ? { read: patch.read } : {}),
+      ...(patch.write !== undefined ? { write: patch.write } : {}),
+    })
+  }
+  const addInputOverrides = (rawOverrides: unknown) => {
+    if (!Array.isArray(rawOverrides)) return
+    for (const rawOverride of rawOverrides) {
+      const override = recordValue(rawOverride)
+      if (!override) continue
+      const context = recordValue(recordValue(override.when)?.context)
+      const size = priceNumber(context?.gt)
+      if (size === undefined) continue
+      const overrideCache = recordValue(override.cache)
+      mergeTier(size, {
+        input: priceNumber(override.price),
+        read: priceNumber(overrideCache?.read),
+        write: cacheWritePrice(overrideCache?.write),
+      })
+    }
+  }
+  const addOutputOverrides = (rawOverrides: unknown) => {
+    if (!Array.isArray(rawOverrides)) return
+    for (const rawOverride of rawOverrides) {
+      const override = recordValue(rawOverride)
+      if (!override) continue
+      const context = recordValue(recordValue(override.when)?.context)
+      const size = priceNumber(context?.gt)
+      if (size === undefined) continue
+      mergeTier(size, { output: priceNumber(override.price) })
+    }
+  }
+  addInputOverrides(input.overrides)
+  addOutputOverrides(output.overrides)
+  const multiplier = rateMultiplier * serviceTierFactor(cost, serviceTier)
+  const toCost = (prices: PriceParts, size?: number): ModelCost => {
+    const value = {
+      input: prices.input * multiplier,
+      output: prices.output * multiplier,
+      cache: {
+        read: prices.read * multiplier,
+        write: prices.write * multiplier,
+      },
+      ...(size !== undefined ? { tier: { type: "context", size: Math.trunc(size) } } : {}),
+    }
+    return value as unknown as ModelCost
+  }
+  const result: ModelCost[] = [toCost(base)]
+  for (const size of [...tiers.keys()].sort((left, right) => left - right)) {
+    const tier = tiers.get(size)
+    if (!tier) continue
+    result.push(
+      toCost(
+        {
+          input: tier.input ?? base.input,
+          output: tier.output ?? base.output,
+          read: tier.read ?? base.read,
+          write: tier.write ?? base.write,
+        },
+        size,
+      ),
+    )
+  }
+  return result
+}
+
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
@@ -294,9 +493,10 @@ export default Plugin.define({
         return (await res.json()) as unknown
       }
 
-      const [listResult, manifestResult] = await Promise.allSettled([
+      const [listResult, manifestResult, billingResult] = await Promise.allSettled([
         fetchJson("/models"),
         fetchJson("/models?format=codex"),
+        fetchJson("/sub2api/billing"),
       ])
 
       let listed: RemoteModel[] = []
@@ -325,6 +525,36 @@ export default Plugin.define({
       if (listResult.status === "fulfilled" && manifestResult.status === "rejected") {
         console.error(`[${PLUGIN_ID}] codex manifest unavailable, using default reasoning efforts:`, manifestResult.reason)
       }
+      const billing = billingResult.status === "fulfilled" ? recordValue(billingResult.value) : undefined
+      const billingMultiplier = priceNumber(billing?.effective_rate_multiplier)
+      const rateMultiplier = billingMultiplier && billingMultiplier > 0 ? billingMultiplier : 1
+
+      const pricingProviderIDs = new Set<string>()
+      for (const item of listed) {
+        if (!item || typeof item.id !== "string" || !item.id.trim()) continue
+        for (const providerID of modelDevProviderIDs(item.id.trim(), item.owned_by)) pricingProviderIDs.add(providerID)
+      }
+      for (const [id, item] of manifest) {
+        for (const providerID of modelDevProviderIDs(id, item.owned_by)) pricingProviderIDs.add(providerID)
+      }
+      const pricingCatalogs = new Map(
+        await Promise.all(
+          [...pricingProviderIDs].map(
+            async (providerID) => [providerID, await loadModelDevProvider(providerID)] as const,
+          ),
+        ),
+      )
+      const modelCosts = (id: string, ownedBy?: unknown, serviceTier?: string): Model.Info["cost"] => {
+        for (const providerID of modelDevProviderIDs(id, ownedBy)) {
+          const provider = pricingCatalogs.get(providerID)
+          const model = provider ? recordValue(provider.models[id]) : undefined
+          const cost = model ? recordValue(model.cost) : undefined
+          if (!cost) continue
+          const costs = modelDevCosts(cost, rateMultiplier, serviceTier)
+          if (costs.length > 0) return costs
+        }
+        return []
+      }
 
       const seen = new Set<string>()
       const buildImage = (id: string, label: string): Model.Info => {
@@ -345,7 +575,7 @@ export default Plugin.define({
           },
         }
       }
-      const build = (id: string, label: string, item?: RemoteModel): Model.Info => {
+      const build = (id: string, label: string, item?: { owned_by?: unknown }): Model.Info => {
         const info = manifest.get(id)
         const protocol = detectProtocol(id, item?.owned_by, info !== undefined)
         const effortSource = effortOverride ?? manifestEfforts(info) ?? DEFAULT_EFFORTS
@@ -367,6 +597,7 @@ export default Plugin.define({
           ...protocolSettings,
           name: label,
           variants: effortVariants(effortSource, protocol),
+          cost: modelCosts(id, item?.owned_by),
           limit: context ? { ...base.limit, context } : base.limit,
           capabilities: inputs.length > 0 ? { ...base.capabilities, input: inputs, output: ["text"] } : base.capabilities,
         }
@@ -389,7 +620,7 @@ export default Plugin.define({
       for (const item of listed) {
         if (item && typeof item.id === "string" && item.id.trim()) listedIDs.add(item.id.trim())
       }
-      const speedModels = (base: Model.Info, item?: RemoteModel): Model.Info[] => {
+      const speedModels = (base: Model.Info, item?: { owned_by?: unknown }): Model.Info[] => {
         const sourceID = String(base.modelID)
         const info = manifest.get(sourceID)
         const tiers = manifestServiceTiers(info)
@@ -408,6 +639,7 @@ export default Plugin.define({
             modelID: base.modelID,
             name: `${base.name} ${serviceTierLabel(tier, speedID)}`,
             settings: { ...(base.settings ?? {}), serviceTier: tier.id },
+            cost: modelCosts(sourceID, item?.owned_by, tier.id),
             variants: base.variants.map((variant) => ({
               ...variant,
               ...(variant.settings ? { settings: { ...variant.settings } } : {}),
@@ -440,8 +672,8 @@ export default Plugin.define({
         for (const [id, item] of manifest) {
           if (seen.has(id) || imageModels.has(id)) continue
           seen.add(id)
-          const model = build(id, modelLabel(item, id))
-          models.push(model, ...speedModels(model))
+          const model = build(id, modelLabel(item, id), item)
+          models.push(model, ...speedModels(model, item))
         }
       }
       for (const id of imageModelIDs) {
@@ -528,6 +760,7 @@ export default Plugin.define({
             model.package,
             model.settings,
             model.experimental,
+            model.cost,
             model.limit.context,
             model.capabilities.input,
             model.capabilities.output,

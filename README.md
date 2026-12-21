@@ -22,3 +22,5 @@ To skip `/connect`, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode
 
 - `/models` — Choose a chat model under `sub2api/`. The gateway supplies reasoning levels and speed tiers when available.
 - `/image` — Choose an image model, or switch directly with `/image <model-id>`. The plugin defaults to the newest available model and remembers your selection.
+
+On Desktop 2.6+, enable **Sub2API** in **Settings → Extensions → Plugins** for a searchable picker. You can also open it from the command palette with **Select Sub2API image model**.

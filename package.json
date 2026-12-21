@@ -9,14 +9,19 @@
     "url": "git+https://github.com/WuShFeng/opencode-sub2api.git"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && tsc -p gui",
     "prepack": "npm run build"
   },
   "exports": {
-    ".": "./dist/index.js"
+    ".": "./dist/index.js",
+    "./tui": "./tui.js",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
-    "dist"
+    "dist",
+    "tui.js",
+    "gui/init.ts",
+    "gui/plugin.toml"
   ],
   "keywords": [
     "opencode",

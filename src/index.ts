@@ -621,14 +621,11 @@ export default Plugin.define({
               {
                 key: "model",
                 title: "Image model",
+                description: `Current: ${current.name}`,
                 type: "string",
                 required: true,
                 default: current.id,
-                options: images.map(({ id, name, time }) => ({
-                  value: id,
-                  label: name,
-                  description: time.released ? `Released ${new Date(time.released).toISOString().slice(0, 10)}` : undefined,
-                })),
+                options: images.map(({ id, name }) => ({ value: id, label: name })),
               },
             ],
           })

@@ -843,7 +843,7 @@ export default Plugin.define({
                   ...images.map((model) => {
                     const id = String(model.id)
                     const name = model.name.trim()
-                    const label = name && name !== id ? `${name} (${id})` : id
+                    const label = name || id
                     const date = model.time.released > 0 ? new Date(model.time.released) : undefined
                     const released = date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(0, 10) : undefined
                     return { value: id, label, ...(released ? { description: `Released ${released}` } : {}) }

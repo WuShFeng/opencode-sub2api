@@ -371,6 +371,15 @@ export default Plugin.define({
     const integrationID = Integration.ID.make(PROVIDER_ID)
 
     await ctx.integration.transform((editor) => {
+      const alias = { type: "string", key: "accountAlias", title: "Account alias (optional)", required: false } as const
+      const url = {
+        type: "string",
+        key: "baseURL",
+        title: "Base URL",
+        placeholder: "https://your-gateway.example/v1",
+        pattern: "^https?://\\S+$",
+        required: true,
+      } as const
       editor.update(integrationID, (integration) => {
         integration.name = PROVIDER_NAME
       })
@@ -379,28 +388,7 @@ export default Plugin.define({
         method: {
           type: "key",
           label: "Sub2API API Key",
-          form: [
-            {
-              type: "string",
-              key: "accountAlias",
-              title: "Account alias (optional)",
-              placeholder: "Personal, Work, …",
-              required: false,
-            },
-            ...(fallbackBaseURL
-              ? []
-              : [
-                  {
-                    type: "string" as const,
-                    key: "baseURL",
-                    title: "Base URL",
-                    description: "Sub2API gateway URL, including /v1",
-                    placeholder: "https://your-gateway.example/v1",
-                    pattern: "^https?://\\S+$",
-                    required: true,
-                  },
-                ]),
-          ],
+          form: fallbackBaseURL ? [alias] : [alias, url],
         },
       })
       editor.method.update({
@@ -448,14 +436,12 @@ export default Plugin.define({
       }
       const available = [...detectedImages].filter((id) => !listed.size || listed.has(id))
       const imageIDs = new Set(imageOverride ?? (available.length ? available : DEFAULT_IMAGE_MODELS))
-      const chatIDs = (entries: Map<string, RemoteModel>) =>
-        [...entries.keys()].filter((id) => !detectedImages.has(id) && !imageIDs.has(id))
-      const chatModels = chatIDs(listed.size ? listed : manifest)
+      const source = listed.size ? listed : manifest
+      const chatModels = [...source.keys()].filter((id) => !detectedImages.has(id) && !imageIDs.has(id))
 
       const owner = (id: string) => listed.get(id)?.owned_by ?? manifest.get(id)?.owned_by
       const label = (id: string) => modelLabel(listed.get(id)) || modelLabel(manifest.get(id)) || id
-      const providers = new Map([...chatModels, ...imageIDs].map((id) => [id, modelDevProviderIDs(id, owner(id))]))
-      const metadata = (id: string) => providers.get(id)?.map((key) => recordValue(catalog(key)?.[id])) ?? []
+      const metadata = (id: string) => modelDevProviderIDs(id, owner(id)).map((key) => recordValue(catalog(key)?.[id]))
 
       const buildImage = (id: string): Model.Info => {
         const item = listed.get(id)
@@ -490,14 +476,8 @@ export default Plugin.define({
       const models: Model.Info[] = []
       const reserved = new Set([...listed.keys(), ...manifest.keys(), ...imageIDs])
       const previous = new Map(chat.map((model) => [String(model.id), model]))
-      const speeds = Map.groupBy(chat, (model) => model.experimental?.speed?.base)
+      const speeds = manifest.size ? undefined : Map.groupBy(chat, (model) => model.experimental?.speed?.base)
       for (const id of chatModels) {
-        const item = listed.get(id)
-        const info = manifest.get(id)
-        const protocol = detectProtocol(id, owner(id), !!info)
-        const effortSource = effortOverride ?? manifestEfforts(info?.supported_reasoning_levels) ?? DEFAULT_EFFORTS
-        const base = Model.Info.default(providerID, Model.ID.make(id))
-        const inputs = Array.isArray(info?.input_modalities) ? uniqueStrings(info.input_modalities) : []
         const entries = metadata(id)
         const costs = (modelID: string, tier?: string) => {
           const current = previous.get(modelID)?.cost
@@ -508,10 +488,9 @@ export default Plugin.define({
           }
           return current ?? []
         }
-        // A periodic list or price update must not drop live variants and
-        // speed models while this account's new manifest is still pending.
+        // Preserve published variants and speeds until the new manifest arrives.
         const existing = previous.get(id)
-        if (!manifest.size && existing && !existing.experimental?.speed) {
+        if (speeds && existing && !existing.experimental?.speed) {
           models.push({ ...existing, cost: costs(id) })
           for (const tier of speeds.get(existing.modelID) ?? []) {
             if (reserved.has(tier.id)) continue
@@ -519,6 +498,12 @@ export default Plugin.define({
           }
           continue
         }
+        const item = listed.get(id)
+        const info = manifest.get(id)
+        const protocol = detectProtocol(id, owner(id), !!info)
+        const effortSource = effortOverride ?? manifestEfforts(info?.supported_reasoning_levels) ?? DEFAULT_EFFORTS
+        const base = Model.Info.default(providerID, Model.ID.make(id))
+        const inputs = Array.isArray(info?.input_modalities) ? uniqueStrings(info.input_modalities) : []
         const context = firstPositive(
           info?.context_window,
           item?.context_window,
@@ -634,25 +619,18 @@ export default Plugin.define({
 
     const activeCredential = async () => {
       const connection = await ctx.integration.connection.active(integrationID)
-      if (!connection) return { connection: undefined, apiKey: undefined, baseURL: fallbackBaseURL }
-      try {
-        const credential = await ctx.integration.connection.resolve(connection)
-        const apiKey =
-          credential?.type === "key"
-            ? credential.key
-            : credential?.type === "oauth"
-              ? credential.access
-              : undefined
-        const credentialBaseURL = credential?.type === "key" ? parseBaseURL(credential.metadata?.baseURL) : undefined
-        return { connection, apiKey, baseURL: credentialBaseURL ?? fallbackBaseURL }
-      } catch (error) {
+      const credential = connection && await ctx.integration.connection.resolve(connection).catch((error) => {
         console.error(`[${PLUGIN_ID}] failed to resolve credential:`, error)
-        return { connection, apiKey: undefined, baseURL: fallbackBaseURL }
+      })
+      if (credential?.type === "key") {
+        const baseURL = parseBaseURL(credential.metadata?.baseURL) ?? fallbackBaseURL
+        return { connection, apiKey: credential.key, baseURL }
       }
+      const apiKey = credential?.type === "oauth" ? credential.access : undefined
+      return { connection, apiKey, baseURL: fallbackBaseURL }
     }
 
-    // Each account owns its requests. Keep only the current round's inputs;
-    // an unfinished endpoint can span timer ticks without blocking the others.
+    // Slow requests can span refresh ticks, but never account switches.
     const discovery = (apiKey: string, baseURL: string) => {
       const controller = new AbortController()
       const { signal } = controller
@@ -705,7 +683,7 @@ export default Plugin.define({
       }
 
       const publish = async () => {
-        if (signal.aborted || !round.listed || (!round.listed.size && !round.manifest.size)) return
+        if (!round.listed || (!round.listed.size && !round.manifest.size)) return
         const models = buildModels(baseURL, round.listed, round.manifest, round.rate, catalog)
         const signature = JSON.stringify(models)
         if (signature === lastSignature) return
@@ -733,7 +711,7 @@ export default Plugin.define({
 
       const start = () => {
         if (pending.has("/models")) return
-        round = newRound()
+        if (pending.size) round = newRound()
         const list = request("/models", loadList, (models) => {
           round.listed = models
         })

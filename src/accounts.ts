@@ -1,7 +1,6 @@
 import { Rpc, type Plugin } from "@opencode/plugin"
 
-// The key form is stored as credential metadata. Only clients can update the
-// native account label, so send them just the public ID and the proposed name.
+// Only clients can apply the key form's alias to the native account label.
 const accounts = Rpc.define({
   id: "sub2api",
   methods: {},
@@ -21,12 +20,14 @@ export const imagePreferenceKey = (id: string) => `imageModel/${id}`
 
 export async function accountUpdates(ctx: Plugin.Context, integrationID: string) {
   const rpc = await ctx.rpc.register(accounts, {})
-  const connections = async () => (await ctx.integration.get({ integrationID })).data.connections
-  // credential.updated also fires on manual renames and deletion. Only apply
-  // the original form answer to IDs added after this instance started.
-  const known = new Set((await connections()).flatMap((item) => item.type === "credential" ? [item.id] : []))
+  const credentials = async () => {
+    const { data } = await ctx.integration.get({ integrationID })
+    return data.connections.filter((item) => item.type === "credential")
+  }
+  // Manual renames also emit credential.updated. Only initialize new IDs.
+  const known = new Set((await credentials()).map((item) => item.id))
   return async (credentialID: string) => {
-    const account = (await connections()).find((item) => item.type === "credential" && item.id === credentialID)
+    const account = (await credentials()).find((item) => item.id === credentialID)
     if (!account) {
       known.delete(credentialID)
       await ctx.storage.remove(imagePreferenceKey(credentialID))
@@ -34,7 +35,7 @@ export async function accountUpdates(ctx: Plugin.Context, integrationID: string)
     }
     if (known.has(credentialID)) return
     known.add(credentialID)
-    if (account.type !== "credential" || account.method !== "key" || !/^Sub2API(?: \d+)?$/.test(account.label)) return
+    if (account.method !== "key" || !/^Sub2API(?: \d+)?$/.test(account.label)) return
     const value = await ctx.integration.connection.resolve(account)
     const alias = value?.type === "key" ? value.metadata?.accountAlias : undefined
     const label = typeof alias === "string" ? alias.trim() : ""

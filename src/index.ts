@@ -785,10 +785,6 @@ export default Plugin.define({
         if (form.metadata?.plugin !== PLUGIN_ID || form.metadata?.kind !== "image-model") return
         const choice = data.answer.model
         if (typeof choice !== "string") return
-        if (choice === "auto") {
-          await setPreferredImageModel(undefined)
-          return
-        }
         const match = availableImageModels().find((model) => String(model.id) === choice)
         if (match) await setPreferredImageModel(String(match.id))
       } catch (error) {
@@ -822,7 +818,7 @@ export default Plugin.define({
           const current =
             preferredImageModel && images.some((model) => String(model.id) === preferredImageModel)
               ? preferredImageModel
-              : "auto"
+              : String(images[0].id)
           await ctx.session.form.create({
             sessionID,
             title: "Select Sub2API image model",
@@ -834,21 +830,14 @@ export default Plugin.define({
                 type: "string",
                 required: true,
                 default: current,
-                options: [
-                  {
-                    value: "auto",
-                    label: `Auto (${String(images[0].id)})`,
-                    description: "Automatically use the newest image model",
-                  },
-                  ...images.map((model) => {
-                    const id = String(model.id)
-                    const name = model.name.trim()
-                    const label = name || id
-                    const date = model.time.released > 0 ? new Date(model.time.released) : undefined
-                    const released = date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(0, 10) : undefined
-                    return { value: id, label, ...(released ? { description: `Released ${released}` } : {}) }
-                  }),
-                ],
+                options: images.map((model) => {
+                  const id = String(model.id)
+                  const name = model.name.trim()
+                  const label = name || id
+                  const date = model.time.released > 0 ? new Date(model.time.released) : undefined
+                  const released = date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(0, 10) : undefined
+                  return { value: id, label, ...(released ? { description: `Released ${released}` } : {}) }
+                }),
               },
             ],
           })

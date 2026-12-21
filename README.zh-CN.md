@@ -21,6 +21,6 @@ opencode plugin add opencode-sub2api@latest
 ## 选择模型
 
 - `/models`：选择 `sub2api/` 下的聊天模型。网关支持时，还可选择思考强度和加速档位。
-- `/image`：选择生图模型，也可用 `/image <模型 ID>` 直接切换。插件默认使用最新的可用模型，并记住你的选择。
+- `/image`：从列表中选择生图模型。插件默认使用最新的可用模型，并记住你的选择。
 
-在 Desktop 2.6+ 的 **设置 → 扩展 → 插件** 中启用 **Sub2API**，即可使用可搜索的弹窗。也可在命令面板中直接选择 **Select Sub2API image model**。
+在 Desktop 2.6+ 的 **设置 → 扩展 → 插件** 中启用 **Sub2API**，即可使用可搜索的弹窗。

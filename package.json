@@ -1,7 +1,7 @@
 {
   "name": "opencode-sub2api",
   "version": "1.0.5",
-  "description": "OpenCode provider plugin for any Sub2API gateway: /connect with base URL + API key, live model discovery, reasoning effort variants, Responses API preference, automatic GPT image generation and context limits.",
+  "description": "Use Sub2API chat and image models in OpenCode V2.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -9,14 +9,19 @@
     "url": "git+https://github.com/WuShFeng/opencode-sub2api.git"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && tsc -p gui",
     "prepack": "npm run build"
   },
   "exports": {
-    ".": "./dist/index.js"
+    ".": "./dist/index.js",
+    "./tui": "./tui.js",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
-    "dist"
+    "dist",
+    "tui.js",
+    "gui/init.ts",
+    "gui/plugin.toml"
   ],
   "keywords": [
     "opencode",

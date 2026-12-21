@@ -2,23 +2,25 @@ import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 
 const PLUGIN_ID = "sub2api.provider"
 const PROVIDER_ID = "sub2api"
-const INTEGRATION_ID = "sub2api"
 const PROVIDER_NAME = "Sub2API"
 const DEFAULT_REFRESH_MS = 600_000
 const MIN_REFRESH_MS = 5_000
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh"]
 const ENV_NAMES = ["SUB2API_API_KEY"]
 const BASE_URL_ENV = "SUB2API_BASE_URL"
-const OPENAI_PACKAGE = "@opencode/ai/providers/openai-compatible"
-const OPENAI_RESPONSES_PACKAGE = "@opencode/ai/providers/openai-compatible/responses"
+const PACKAGES = {
+  chat: "@opencode/ai/providers/openai-compatible",
+  responses: "@opencode/ai/providers/openai-compatible/responses",
+  anthropic: "@opencode/ai/providers/anthropic-compatible",
+  google: "@opencode/ai/providers/google",
+}
 const IMAGE_PACKAGE = "@opencode/ai/providers/openai-compatible/images"
-const ANTHROPIC_PACKAGE = "@opencode/ai/providers/anthropic-compatible"
-const GOOGLE_PACKAGE = "@opencode/ai/providers/google"
 const DEFAULT_IMAGE_MODELS = ["gpt-image-2"]
 const MODELS_DEV_PROVIDERS_URL = "https://models.dev/experimental/v2.0/providers"
 const MODELS_DEV_CACHE_MS = 600_000
+const IMAGE_MODEL_STORAGE_KEY = "imageModel"
 
-type Protocol = "responses" | "chat" | "anthropic" | "google"
+type Protocol = keyof typeof PACKAGES
 
 type Sub2APIOptions = {
   baseURL?: string
@@ -27,40 +29,14 @@ type Sub2APIOptions = {
   imageModels?: string[] | false
 }
 
-type RemoteModel = {
-  id?: unknown
-  type?: unknown
-  display_name?: unknown
-  name?: unknown
-  owned_by?: unknown
-}
-
-type RemoteManifestModel = {
-  slug?: unknown
-  id?: unknown
-  display_name?: unknown
-  name?: unknown
-  supported_reasoning_levels?: unknown
-  service_tiers?: unknown
-  context_window?: unknown
-  max_context_window?: unknown
-  input_modalities?: unknown
-  owned_by?: unknown
-}
+type RemoteModel = Record<string, unknown>
 
 type ServiceTier = {
   id: string
   name?: string
 }
 
-type ModelDevProvider = {
-  models: Record<string, unknown>
-}
-
-type CachedModelDevProvider = {
-  timestamp: number
-  data: ModelDevProvider | undefined
-}
+type ModelCatalog = Record<string, unknown>
 
 type PriceParts = {
   input: number
@@ -71,11 +47,14 @@ type PriceParts = {
 
 type ModelCost = Model.Info["cost"][number]
 
-const modelDevProviders = new Map<string, CachedModelDevProvider>()
+const modelDevProviders = new Map<string, { timestamp: number; models: ModelCatalog }>()
+
+function trimmed(value: unknown) {
+  return typeof value === "string" ? value.trim() : ""
+}
 
 function parseBaseURL(input: unknown): string | undefined {
-  if (typeof input !== "string") return undefined
-  const raw = input.trim().replace(/\/+$/, "")
+  const raw = trimmed(input).replace(/\/+$/, "")
   if (!raw) return undefined
   try {
     const url = new URL(raw)
@@ -87,22 +66,28 @@ function parseBaseURL(input: unknown): string | undefined {
   return raw
 }
 
-function isImageModelId(id: string) {
-  const name = id.toLowerCase()
-  return /^(?:gpt-image-|chatgpt-image|dall-e-)/.test(name)
+function indexModels(result: PromiseSettledResult<unknown>, field: "data" | "models") {
+  const models = new Map<string, RemoteModel>()
+  const items = result.status === "fulfilled" ? recordValue(result.value)?.[field] : undefined
+  if (!Array.isArray(items)) return models
+  for (const raw of items) {
+    const item = recordValue(raw)
+    if (!item) continue
+    const id = (field === "models" && trimmed(item.slug)) || trimmed(item.id)
+    if (id && !models.has(id)) models.set(id, item)
+  }
+  return models
 }
 
-function isRemoteImageModel(item: RemoteModel) {
-  if (typeof item.id === "string" && isImageModelId(item.id.trim())) return true
-  const type = typeof item.type === "string" ? item.type.toLowerCase() : ""
-  return type === "image" || type === "images" || type === "image_generation"
+function isRemoteImageModel(id: string, item: RemoteModel) {
+  return /^(?:gpt-image-|chatgpt-image|dall-e-)/i.test(id) || /^(?:images?|image_generation)$/i.test(trimmed(item.type))
 }
 
 function detectProtocol(id: string, ownedBy?: unknown, inManifest = false): Protocol {
   const name = id.toLowerCase()
   if (name.includes("claude") || name.includes("anthropic")) return "anthropic"
   if (name.includes("gemini") || name.includes("gemma")) return "google"
-  const owner = typeof ownedBy === "string" ? ownedBy.toLowerCase() : ""
+  const owner = trimmed(ownedBy).toLowerCase()
   if (owner.includes("anthropic")) return "anthropic"
   if (owner.includes("google")) return "google"
   if (owner.includes("openai") || inManifest) return "responses"
@@ -131,53 +116,30 @@ function normalizeRefreshMs(input: unknown) {
   return Math.max(MIN_REFRESH_MS, Math.floor(value))
 }
 
-function uniqueStrings(values: readonly unknown[]): string[] {
-  const result: string[] = []
-  for (const item of values) {
-    if (typeof item !== "string") continue
-    const value = item.trim()
-    if (!value || result.includes(value)) continue
-    result.push(value)
-  }
-  return result
+function uniqueStrings(values: readonly unknown[]) {
+  return [...new Set(values.map(trimmed).filter(Boolean))]
 }
 
-function normalizeEffortOverride(input: unknown): string[] | undefined {
+function normalizeListOverride(input: unknown): string[] | undefined {
   if (input === false) return []
   if (!Array.isArray(input)) return undefined
   return uniqueStrings(input)
 }
 
-function normalizeImageOverride(input: unknown): string[] | undefined {
-  if (input === false) return []
-  if (!Array.isArray(input)) return undefined
-  return uniqueStrings(input)
-}
-
-function manifestEfforts(item: RemoteManifestModel | undefined): string[] | undefined {
-  if (!item || !Array.isArray(item.supported_reasoning_levels)) return undefined
-  const levels = uniqueStrings(
-    item.supported_reasoning_levels.map((level) => {
-      if (typeof level === "string") return level
-      if (level && typeof level === "object" && typeof (level as { effort?: unknown }).effort === "string") {
-        return (level as { effort: string }).effort
-      }
-      return undefined
-    }),
-  )
+function manifestEfforts(raw: unknown) {
+  if (!Array.isArray(raw)) return undefined
+  const levels = uniqueStrings(raw.map((level) => recordValue(level)?.effort ?? level))
   return levels.length > 0 ? levels : undefined
 }
 
-function manifestServiceTiers(item: RemoteManifestModel | undefined): ServiceTier[] {
-  if (!item || !Array.isArray(item.service_tiers)) return []
+function manifestServiceTiers(values: unknown): ServiceTier[] {
+  if (!Array.isArray(values)) return []
   const tiers: ServiceTier[] = []
-  for (const raw of item.service_tiers) {
-    if (!raw || typeof raw !== "object") continue
-    const record = raw as { id?: unknown; name?: unknown }
-    const id = typeof record.id === "string" ? record.id.trim() : ""
+  for (const raw of values) {
+    const record = recordValue(raw)
+    const id = trimmed(record?.id)
     if (!id || tiers.some((tier) => tier.id === id)) continue
-    const name = typeof record.name === "string" ? record.name.trim() : ""
-    tiers.push(name ? { id, name } : { id })
+    tiers.push({ id, name: trimmed(record?.name) || undefined })
   }
   return tiers
 }
@@ -190,9 +152,11 @@ function serviceTierLabel(tier: ServiceTier, speedID: string) {
   return tier.name ?? `${speedID.charAt(0).toUpperCase()}${speedID.slice(1)}`
 }
 
-function positiveInt(value: unknown) {
-  const number = Number(value)
-  return Number.isFinite(number) && number > 0 ? Math.floor(number) : undefined
+function firstPositive(...values: unknown[]) {
+  for (const value of values) {
+    const number = Math.floor(Number(value))
+    if (Number.isFinite(number) && number > 0) return number
+  }
 }
 
 function effortVariants(efforts: readonly string[], protocol: Protocol): Model.Info["variants"] {
@@ -230,10 +194,8 @@ function effortVariants(efforts: readonly string[], protocol: Protocol): Model.I
   })
 }
 
-function modelLabel(item: { display_name?: unknown; name?: unknown }, fallback: string) {
-  if (typeof item.display_name === "string" && item.display_name.trim()) return item.display_name.trim()
-  if (typeof item.name === "string" && item.name.trim()) return item.name.trim()
-  return fallback
+function modelLabel(item?: RemoteModel) {
+  return trimmed(item?.display_name) || trimmed(item?.name)
 }
 
 function errorMessage(reason: unknown) {
@@ -251,57 +213,78 @@ function priceNumber(value: unknown): number | undefined {
   return value
 }
 
-function cacheWritePrice(value: unknown): number | undefined {
-  const direct = priceNumber(value)
-  if (direct !== undefined) return direct
-  const prices = recordValue(value)
-  if (!prices) return undefined
-  let result: number | undefined
-  for (const item of Object.values(prices)) {
-    const price = priceNumber(item)
-    if (price !== undefined && (result === undefined || price < result)) result = price
+function firstTimestamp(...values: unknown[]) {
+  for (const value of values) {
+    if (typeof value !== "number" && typeof value !== "string") continue
+    let timestamp = Number(value)
+    if (Number.isNaN(timestamp)) timestamp = Date.parse(String(value))
+    else if (timestamp < 1e12) timestamp *= 1000
+    const millis = new Date(timestamp).getTime()
+    if (millis > 0) return millis
   }
-  return result
+  return 0
+}
+
+const versionOrder = new Intl.Collator("en", { numeric: true })
+
+function imageVersion(id: string) {
+  const name = id.toLowerCase().replace(/(?:19|20)\d{2}[-_.]?\d{2}[-_.]?\d{2}/g, "")
+  const match = /^(.+?)[-_/@:]+v?(\d+(?:\.\d+)*)(?:[-_/@:]|$)/.exec(name)
+  return match ? { family: match[1], version: match[2] } : { family: name, version: "" }
+}
+
+function compareImageModels(left: Model.Info, right: Model.Info) {
+  const byDate = right.time.released - left.time.released
+  if (byDate) return byDate
+  const a = imageVersion(left.id)
+  const b = imageVersion(right.id)
+  return (
+    a.family.localeCompare(b.family, "en") ||
+    versionOrder.compare(b.version, a.version) ||
+    left.id.localeCompare(right.id, "en")
+  )
+}
+
+function withPreferredImageModel(images: Model.Info[], preferredID?: string) {
+  if (!preferredID || images[0]?.id === preferredID) return images
+  return images.map((model) =>
+    model.id === preferredID ? { ...model, time: { ...model.time, released: images[0].time.released + 1 } } : model,
+  )
+}
+
+function cacheWritePrice(value: unknown): number | undefined {
+  const prices = recordValue(value)
+  if (!prices) return priceNumber(value)
+  const valid = Object.values(prices).map(priceNumber).filter((price) => price !== undefined)
+  return valid.length ? Math.min(...valid) : undefined
 }
 
 function modelDevProviderIDs(id: string, ownedBy?: unknown) {
-  const result: string[] = []
-  if (typeof ownedBy === "string") {
-    const normalized = ownedBy
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, "-")
-    if (normalized) result.push(normalized)
-  }
+  const result = [trimmed(ownedBy).toLowerCase().replace(/[^a-z0-9._-]+/g, "-")]
   const name = id.toLowerCase()
-  if (/^(?:gpt-|chatgpt-|codex|o\d)/.test(name)) result.push("openai")
+  if (/^(?:gpt-|chatgpt-|codex|o\d|dall-e-)/.test(name)) result.push("openai")
   else if (name.includes("claude") || name.includes("anthropic")) result.push("anthropic")
   else if (name.includes("gemini") || name.includes("gemma")) result.push("google")
   return uniqueStrings(result)
 }
 
-async function loadModelDevProvider(providerID: string): Promise<ModelDevProvider | undefined> {
+async function loadModelDevProvider(providerID: string): Promise<ModelCatalog> {
   const now = Date.now()
   const cached = modelDevProviders.get(providerID)
-  if (cached && now - cached.timestamp < MODELS_DEV_CACHE_MS) return cached.data
+  if (cached && now - cached.timestamp < MODELS_DEV_CACHE_MS) return cached.models
+  let models: ModelCatalog
   try {
     const response = await fetch(`${MODELS_DEV_PROVIDERS_URL}/${encodeURIComponent(providerID)}.json`, {
       headers: { Accept: "application/json", "User-Agent": "opencode-sub2api" },
       signal: AbortSignal.timeout(10_000),
     })
-    if (!response.ok) {
-      modelDevProviders.set(providerID, { timestamp: now, data: undefined })
-      return undefined
-    }
-    const body = recordValue(await response.json())
-    const models = recordValue(body?.models)
-    const data = models ? { models } : undefined
-    modelDevProviders.set(providerID, { timestamp: now, data })
-    return data
+    const body = response.ok ? recordValue(await response.json()) : undefined
+    models = recordValue(body?.models) ?? {}
   } catch {
-    modelDevProviders.set(providerID, { timestamp: now, data: undefined })
-    return undefined
+    models = {}
   }
+  modelDevProviders.set(providerID, { timestamp: now, models })
+  return models
 }
 
 function serviceTierFactor(cost: unknown, serviceTier: string | undefined) {
@@ -315,15 +298,11 @@ function serviceTierFactor(cost: unknown, serviceTier: string | undefined) {
     const when = recordValue(rule?.when)
     if (!rule || !when) continue
     if (Object.keys(when).some((key) => key !== "service_tier" && key !== "date")) continue
-    const tier = recordValue(when.service_tier)
-    if (!tier || tier.equals !== serviceTier) continue
+    if (recordValue(when.service_tier)?.equals !== serviceTier) continue
     const date = recordValue(when.date)
-    if (date) {
-      if (typeof date.lt === "string" && !(today < date.lt)) continue
-      if (typeof date.gte === "string" && !(today >= date.gte)) continue
-    }
-    const ruleFactor = priceNumber(recordValue(rule.factor)?.text)
-    if (ruleFactor !== undefined) factor *= ruleFactor
+    if (typeof date?.lt === "string" && today >= date.lt) continue
+    if (typeof date?.gte === "string" && today < date.gte) continue
+    factor *= priceNumber(recordValue(rule.factor)?.text) ?? 1
   }
   return factor
 }
@@ -344,49 +323,29 @@ function modelDevCosts(rawCost: unknown, rateMultiplier: number, serviceTier?: s
     read: priceNumber(cache?.read) ?? 0,
     write: cacheWritePrice(cache?.write) ?? 0,
   }
-  const tiers = new Map<number, Partial<PriceParts>>()
-  const mergeTier = (size: number, patch: Partial<PriceParts>) => {
-    const current = tiers.get(size) ?? {}
-    tiers.set(size, {
-      ...current,
-      ...(patch.input !== undefined ? { input: patch.input } : {}),
-      ...(patch.output !== undefined ? { output: patch.output } : {}),
-      ...(patch.read !== undefined ? { read: patch.read } : {}),
-      ...(patch.write !== undefined ? { write: patch.write } : {}),
-    })
-  }
-  const addInputOverrides = (rawOverrides: unknown) => {
-    if (!Array.isArray(rawOverrides)) return
-    for (const rawOverride of rawOverrides) {
-      const override = recordValue(rawOverride)
+  const tiers = new Map<number, PriceParts>()
+  for (const side of ["input", "output"] as const) {
+    const overrides = side === "input" ? input.overrides : output.overrides
+    if (!Array.isArray(overrides)) continue
+    for (const raw of overrides) {
+      const override = recordValue(raw)
       if (!override) continue
       const context = recordValue(recordValue(override.when)?.context)
       const size = priceNumber(context?.gt)
       if (size === undefined) continue
-      const overrideCache = recordValue(override.cache)
-      mergeTier(size, {
-        input: priceNumber(override.price),
-        read: priceNumber(overrideCache?.read),
-        write: cacheWritePrice(overrideCache?.write),
-      })
+      const tier = tiers.get(size) ?? { ...base }
+      tier[side] = priceNumber(override.price) ?? tier[side]
+      if (side === "input") {
+        const cache = recordValue(override.cache)
+        tier.read = priceNumber(cache?.read) ?? tier.read
+        tier.write = cacheWritePrice(cache?.write) ?? tier.write
+      }
+      tiers.set(size, tier)
     }
   }
-  const addOutputOverrides = (rawOverrides: unknown) => {
-    if (!Array.isArray(rawOverrides)) return
-    for (const rawOverride of rawOverrides) {
-      const override = recordValue(rawOverride)
-      if (!override) continue
-      const context = recordValue(recordValue(override.when)?.context)
-      const size = priceNumber(context?.gt)
-      if (size === undefined) continue
-      mergeTier(size, { output: priceNumber(override.price) })
-    }
-  }
-  addInputOverrides(input.overrides)
-  addOutputOverrides(output.overrides)
   const multiplier = rateMultiplier * serviceTierFactor(cost, serviceTier)
   const toCost = (prices: PriceParts, size?: number): ModelCost => {
-    const value = {
+    return {
       input: prices.input * multiplier,
       output: prices.output * multiplier,
       cache: {
@@ -394,26 +353,10 @@ function modelDevCosts(rawCost: unknown, rateMultiplier: number, serviceTier?: s
         write: prices.write * multiplier,
       },
       ...(size !== undefined ? { tier: { type: "context", size: Math.trunc(size) } } : {}),
-    }
-    return value as unknown as ModelCost
+    } as ModelCost
   }
-  const result: ModelCost[] = [toCost(base)]
-  for (const size of [...tiers.keys()].sort((left, right) => left - right)) {
-    const tier = tiers.get(size)
-    if (!tier) continue
-    result.push(
-      toCost(
-        {
-          input: tier.input ?? base.input,
-          output: tier.output ?? base.output,
-          read: tier.read ?? base.read,
-          write: tier.write ?? base.write,
-        },
-        size,
-      ),
-    )
-  }
-  return result
+  const sorted = [...tiers].sort(([a], [b]) => a - b)
+  return [toCost(base), ...sorted.map(([size, prices]) => toCost(prices, size))]
 }
 
 export default Plugin.define({
@@ -421,14 +364,12 @@ export default Plugin.define({
   async setup(ctx) {
     const options = (ctx.options ?? {}) as Sub2APIOptions
     const refreshMs = normalizeRefreshMs(options.refreshMs)
-    const effortOverride = normalizeEffortOverride(options.efforts)
-    const imageOverride = normalizeImageOverride(options.imageModels)
-    const presetBaseURL = parseBaseURL(options.baseURL)
-    const envBaseURL = parseBaseURL(process.env[BASE_URL_ENV])
-    const fallbackBaseURL = presetBaseURL ?? envBaseURL
+    const effortOverride = normalizeListOverride(options.efforts)
+    const imageOverride = normalizeListOverride(options.imageModels)
+    const fallbackBaseURL = parseBaseURL(options.baseURL) ?? parseBaseURL(process.env[BASE_URL_ENV])
 
     const providerID = Provider.ID.make(PROVIDER_ID)
-    const integrationID = Integration.ID.make(INTEGRATION_ID)
+    const integrationID = Integration.ID.make(PROVIDER_ID)
 
     await ctx.integration.transform((editor) => {
       editor.update(integrationID, (integration) => {
@@ -446,7 +387,7 @@ export default Plugin.define({
                   type: "string",
                   key: "baseURL",
                   title: "Base URL",
-                  description: "Sub2API gateway URL, including /v1 (for example https://your-gateway.example/v1)",
+                  description: "Sub2API gateway URL, including /v1",
                   placeholder: "https://your-gateway.example/v1",
                   pattern: "^https?://\\S+$",
                   required: true,
@@ -460,13 +401,20 @@ export default Plugin.define({
       })
     })
 
-    type ActiveConnection = Awaited<ReturnType<typeof ctx.integration.connection.active>>
-    const source: { models: Model.Info[]; connection: ActiveConnection; baseURL: string | undefined } = {
-      models: [],
-      connection: undefined,
-      baseURL: fallbackBaseURL,
+    let preferredImageModel: string | undefined
+    try {
+      preferredImageModel = trimmed(await ctx.storage.get(IMAGE_MODEL_STORAGE_KEY)) || undefined
+    } catch (error) {
+      console.error(`[${PLUGIN_ID}] failed to load image model preference:`, error)
     }
+
+    type ActiveConnection = Awaited<ReturnType<typeof ctx.integration.connection.active>>
+    let connection: ActiveConnection
+    let providerURL = fallbackBaseURL
+    let chat: Model.Info[] = []
+    let images: Model.Info[] = []
     let lastSignature = ""
+    let disposed = false
 
     await ctx.provider.transform((editor) => {
       editor.add({
@@ -474,15 +422,15 @@ export default Plugin.define({
           ...Provider.Info.empty(providerID),
           name: PROVIDER_NAME,
           integrationID,
-          package: OPENAI_RESPONSES_PACKAGE,
-          settings: source.baseURL ? { baseURL: source.baseURL } : {},
+          package: PACKAGES.responses,
+          settings: providerURL ? { baseURL: providerURL } : {},
         },
-        models: source.models,
-        sourceConnection: source.connection,
+        models: [...chat, ...withPreferredImageModel(images, preferredImageModel)],
+        sourceConnection: connection,
       })
     })
 
-    const loadModels = async (apiKey: string, baseURL: string): Promise<Model.Info[]> => {
+    const loadModels = async (apiKey: string, baseURL: string) => {
       const headers = { Authorization: `Bearer ${apiKey}`, Accept: "application/json" }
       const fetchJson = async (path: string) => {
         const res = await fetch(`${baseURL}${path}`, { headers, signal: AbortSignal.timeout(15_000) })
@@ -499,24 +447,8 @@ export default Plugin.define({
         fetchJson("/sub2api/billing"),
       ])
 
-      let listed: RemoteModel[] = []
-      if (listResult.status === "fulfilled") {
-        const body = listResult.value as { data?: unknown }
-        if (Array.isArray(body?.data)) listed = body.data as RemoteModel[]
-      }
-
-      const manifest = new Map<string, RemoteManifestModel>()
-      if (manifestResult.status === "fulfilled") {
-        const body = manifestResult.value as { models?: unknown }
-        if (Array.isArray(body?.models)) {
-          for (const raw of body.models) {
-            if (!raw || typeof raw !== "object") continue
-            const item = raw as RemoteManifestModel
-            const id = typeof item.slug === "string" ? item.slug.trim() : typeof item.id === "string" ? item.id.trim() : ""
-            if (id) manifest.set(id, item)
-          }
-        }
-      }
+      const listed = indexModels(listResult, "data")
+      const manifest = indexModels(manifestResult, "models")
 
       if (listResult.status === "rejected" && manifest.size === 0) {
         const detail = manifestResult.status === "rejected" ? errorMessage(manifestResult.reason) : "empty Codex manifest"
@@ -526,45 +458,50 @@ export default Plugin.define({
         console.error(`[${PLUGIN_ID}] codex manifest unavailable, using default reasoning efforts:`, manifestResult.reason)
       }
       const billing = billingResult.status === "fulfilled" ? recordValue(billingResult.value) : undefined
-      const billingMultiplier = priceNumber(billing?.effective_rate_multiplier)
-      const rateMultiplier = billingMultiplier && billingMultiplier > 0 ? billingMultiplier : 1
+      const rateMultiplier = priceNumber(billing?.effective_rate_multiplier) || 1
 
-      const pricingProviderIDs = new Set<string>()
-      for (const item of listed) {
-        if (!item || typeof item.id !== "string" || !item.id.trim()) continue
-        for (const providerID of modelDevProviderIDs(item.id.trim(), item.owned_by)) pricingProviderIDs.add(providerID)
-      }
-      for (const [id, item] of manifest) {
-        for (const providerID of modelDevProviderIDs(id, item.owned_by)) pricingProviderIDs.add(providerID)
-      }
-      const pricingCatalogs = new Map(
-        await Promise.all(
-          [...pricingProviderIDs].map(
-            async (providerID) => [providerID, await loadModelDevProvider(providerID)] as const,
-          ),
-        ),
-      )
-      const modelCosts = (id: string, ownedBy?: unknown, serviceTier?: string): Model.Info["cost"] => {
-        for (const providerID of modelDevProviderIDs(id, ownedBy)) {
-          const provider = pricingCatalogs.get(providerID)
-          const model = provider ? recordValue(provider.models[id]) : undefined
-          const cost = model ? recordValue(model.cost) : undefined
-          if (!cost) continue
-          const costs = modelDevCosts(cost, rateMultiplier, serviceTier)
-          if (costs.length > 0) return costs
+      const detectedImages = new Set<string>()
+      for (const entries of [listed, manifest]) {
+        for (const [id, item] of entries) {
+          if (isRemoteImageModel(id, item)) detectedImages.add(id)
         }
-        return []
       }
+      const available = [...detectedImages].filter((id) => !listed.size || listed.has(id))
+      const imageIDs = new Set(imageOverride ?? (available.length ? available : DEFAULT_IMAGE_MODELS))
+      const chatIDs = (entries: Map<string, RemoteModel>) =>
+        [...entries.keys()].filter((id) => !detectedImages.has(id) && !imageIDs.has(id))
+      const listedChat = chatIDs(listed)
+      const chatModels = listedChat.length ? listedChat : chatIDs(manifest)
 
-      const seen = new Set<string>()
-      const buildImage = (id: string, label: string): Model.Info => {
+      const owner = (id: string) => listed.get(id)?.owned_by ?? manifest.get(id)?.owned_by
+      const label = (id: string) => modelLabel(listed.get(id)) || modelLabel(manifest.get(id)) || id
+      const providers = new Map([...chatModels, ...imageIDs].map((id) => [id, modelDevProviderIDs(id, owner(id))]))
+      const providerIDs = new Set([...providers.values()].flat())
+      const catalogs = new Map(
+        await Promise.all([...providerIDs].map(async (id) => [id, await loadModelDevProvider(id)] as const)),
+      )
+      const metadata = (id: string) => providers.get(id)?.map((key) => recordValue(catalogs.get(key)?.[id])) ?? []
+
+      const buildImage = (id: string): Model.Info => {
+        const item = listed.get(id)
+        const info = manifest.get(id)
+        const released = firstTimestamp(
+          ...metadata(id).map((model) => model?.release_date),
+          item?.release_date,
+          info?.release_date,
+          item?.created,
+          info?.created,
+          item?.created_at,
+          info?.created_at,
+        )
+
         const base = Model.Info.default(providerID, Model.ID.make(id))
         return {
           ...base,
           type: "image",
           package: IMAGE_PACKAGE,
-          name: label,
-          variants: [],
+          name: label(id),
+          time: { ...base.time, released },
           limit: { ...base.limit, context: 0, output: 0 },
           capabilities: {
             ...base.capabilities,
@@ -575,115 +512,126 @@ export default Plugin.define({
           },
         }
       }
-      const build = (id: string, label: string, item?: { owned_by?: unknown }): Model.Info => {
+      const models: Model.Info[] = []
+      const reserved = new Set([...listed.keys(), ...manifest.keys(), ...imageIDs])
+      for (const id of chatModels) {
+        const item = listed.get(id)
         const info = manifest.get(id)
-        const protocol = detectProtocol(id, item?.owned_by, info !== undefined)
-        const effortSource = effortOverride ?? manifestEfforts(info) ?? DEFAULT_EFFORTS
+        const protocol = detectProtocol(id, owner(id), !!info)
+        const effortSource = effortOverride ?? manifestEfforts(info?.supported_reasoning_levels) ?? DEFAULT_EFFORTS
         const base = Model.Info.default(providerID, Model.ID.make(id))
-        const inputs = Array.isArray(info?.input_modalities)
-          ? uniqueStrings(info.input_modalities as readonly unknown[])
-          : []
-        const context = positiveInt(info?.context_window)
-        const protocolSettings =
-          protocol === "anthropic"
-            ? { package: ANTHROPIC_PACKAGE }
-            : protocol === "google"
-              ? { package: GOOGLE_PACKAGE, settings: { baseURL: googleBaseURL(baseURL) } }
-              : protocol === "responses"
-                ? { package: OPENAI_RESPONSES_PACKAGE }
-                : { package: OPENAI_PACKAGE }
-        return {
+        const inputs = Array.isArray(info?.input_modalities) ? uniqueStrings(info.input_modalities) : []
+        const entries = metadata(id)
+        const costs = (tier?: string) => {
+          for (const entry of entries) {
+            const prices = modelDevCosts(entry?.cost, rateMultiplier, tier)
+            if (prices.length) return prices
+          }
+          return []
+        }
+        const context = firstPositive(
+          info?.context_window,
+          item?.context_window,
+          info?.max_context_window,
+          item?.max_context_window,
+        )
+        const model: Model.Info = {
           ...base,
-          ...protocolSettings,
-          name: label,
+          package: PACKAGES[protocol],
+          settings: protocol === "google" ? { baseURL: googleBaseURL(baseURL) } : undefined,
+          name: label(id),
           variants: effortVariants(effortSource, protocol),
-          cost: modelCosts(id, item?.owned_by),
+          cost: costs(),
           limit: context ? { ...base.limit, context } : base.limit,
           capabilities: inputs.length > 0 ? { ...base.capabilities, input: inputs, output: ["text"] } : base.capabilities,
         }
-      }
-
-      const detectedImageIDs = uniqueStrings(
-        listed
-          .filter((item) => item && typeof item.id === "string" && isRemoteImageModel(item))
-          .map((item) => item.id as string),
-      )
-      const imageModelIDs =
-        imageOverride !== undefined
-          ? imageOverride
-          : detectedImageIDs.length > 0
-            ? detectedImageIDs
-            : DEFAULT_IMAGE_MODELS
-      const imageModels = new Set(imageModelIDs)
-
-      const listedIDs = new Set<string>()
-      for (const item of listed) {
-        if (item && typeof item.id === "string" && item.id.trim()) listedIDs.add(item.id.trim())
-      }
-      const speedModels = (base: Model.Info, item?: { owned_by?: unknown }): Model.Info[] => {
-        const sourceID = String(base.modelID)
-        const info = manifest.get(sourceID)
-        const tiers = manifestServiceTiers(info)
-        if (tiers.length === 0) return []
-        const protocol = detectProtocol(sourceID, item?.owned_by, info !== undefined)
-        if (protocol !== "responses" && protocol !== "chat") return []
-        const result: Model.Info[] = []
+        models.push(model)
+        if (protocol !== "responses" && protocol !== "chat") continue
+        const tiers = manifestServiceTiers(info?.service_tiers)
         for (const tier of tiers) {
           const speedID = serviceTierSpeedID(tier.id, tiers)
-          const id = `${sourceID}-${speedID}`
-          if (seen.has(id) || listedIDs.has(id) || manifest.has(id)) continue
-          seen.add(id)
-          result.push({
-            ...base,
-            id: Model.ID.make(id),
-            modelID: base.modelID,
-            name: `${base.name} ${serviceTierLabel(tier, speedID)}`,
-            settings: { ...(base.settings ?? {}), serviceTier: tier.id },
-            cost: modelCosts(sourceID, item?.owned_by, tier.id),
-            variants: base.variants.map((variant) => ({
-              ...variant,
-              ...(variant.settings ? { settings: { ...variant.settings } } : {}),
-            })),
+          const tierID = `${id}-${speedID}`
+          if (reserved.has(tierID)) continue
+          reserved.add(tierID)
+          models.push({
+            ...model,
+            id: Model.ID.make(tierID),
+            name: `${model.name} ${serviceTierLabel(tier, speedID)}`,
+            settings: { ...model.settings, serviceTier: tier.id },
+            cost: costs(tier.id),
             experimental: {
-              ...(base.experimental ?? {}),
-              speed: { base: base.modelID, id: speedID, faster: true },
+              ...model.experimental,
+              speed: { base: model.modelID, id: speedID, faster: true },
             },
           })
         }
-        return result
       }
-
-      const models: Model.Info[] = []
-      for (const item of listed) {
-        if (!item || typeof item.id !== "string") continue
-        const id = item.id.trim()
-        if (!id || seen.has(id)) continue
-        if (imageModels.has(id)) {
-          seen.add(id)
-          models.push(buildImage(id, modelLabel(item, id)))
-          continue
-        }
-        if (isRemoteImageModel(item)) continue
-        seen.add(id)
-        const model = build(id, modelLabel(item, id), item)
-        models.push(model, ...speedModels(model, item))
-      }
-      if (models.length === 0) {
-        for (const [id, item] of manifest) {
-          if (seen.has(id) || imageModels.has(id)) continue
-          seen.add(id)
-          const model = build(id, modelLabel(item, id), item)
-          models.push(model, ...speedModels(model, item))
-        }
-      }
-      for (const id of imageModelIDs) {
-        if (seen.has(id)) continue
-        seen.add(id)
-        const info = manifest.get(id)
-        models.push(buildImage(id, info ? modelLabel(info, id) : id))
-      }
-      return models
+      return { chat: models, images: [...imageIDs].map(buildImage).sort(compareImageModels) }
     }
+
+    const setPreferredImageModel = async (id: string) => {
+      preferredImageModel = id
+      try {
+        await ctx.storage.set(IMAGE_MODEL_STORAGE_KEY, id)
+      } catch (error) {
+        console.error(`[${PLUGIN_ID}] failed to save image model preference:`, error)
+      }
+      if (!disposed) await ctx.provider.reload()
+    }
+
+    const handleImageFormReply = async (data: {
+      id: string
+      sessionID: string
+      answer: Record<string, unknown>
+    }) => {
+      try {
+        const choice = data.answer.model
+        if (typeof choice !== "string" || !images.some((model) => model.id === choice)) return
+        const form = await ctx.session.form.get({ sessionID: data.sessionID, formID: data.id })
+        if (form.metadata?.plugin === PLUGIN_ID && form.metadata.kind === "image-model") {
+          await setPreferredImageModel(choice)
+        }
+      } catch (error) {
+        console.error(`[${PLUGIN_ID}] failed to handle image model selection:`, error)
+      }
+    }
+
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "image",
+        description: "Switch the Sub2API image generation model: /image [model]",
+        execute: async ({ sessionID, prompt }) => {
+          const text = prompt.text.trim()
+          if (!images.length) throw new Error("No Sub2API image models are available")
+          if (text && text.toLowerCase() !== "list") {
+            const requested = text.toLowerCase().replace(/^sub2api\//, "")
+            const match = images.find((model) => model.id.toLowerCase() === requested)
+            if (!match) {
+              const choices = images.map((model) => model.id).join(", ")
+              throw new Error(`Unknown Sub2API image model "${text}". Available: ${choices}`)
+            }
+            return setPreferredImageModel(match.id)
+          }
+          const current = images.find((model) => model.id === preferredImageModel) ?? images[0]
+          await ctx.session.form.create({
+            sessionID,
+            title: "Select Sub2API image model",
+            metadata: { plugin: PLUGIN_ID, kind: "image-model" },
+            fields: [
+              {
+                key: "model",
+                title: "Image model",
+                description: `Current: ${current.name}`,
+                type: "string",
+                required: true,
+                default: current.id,
+                options: images.map(({ id, name }) => ({ value: id, label: name })),
+              },
+            ],
+          })
+        },
+      })
+    })
 
     const activeCredential = async () => {
       const connection = await ctx.integration.connection.active(integrationID)
@@ -696,10 +644,7 @@ export default Plugin.define({
             : credential?.type === "oauth"
               ? credential.access
               : undefined
-        const credentialBaseURL =
-          credential?.type === "key" && credential.metadata && typeof credential.metadata.baseURL === "string"
-            ? parseBaseURL(credential.metadata.baseURL)
-            : undefined
+        const credentialBaseURL = credential?.type === "key" ? parseBaseURL(credential.metadata?.baseURL) : undefined
         return { connection, apiKey, baseURL: credentialBaseURL ?? fallbackBaseURL }
       } catch (error) {
         console.error(`[${PLUGIN_ID}] failed to resolve credential:`, error)
@@ -707,7 +652,6 @@ export default Plugin.define({
       }
     }
 
-    let disposed = false
     let inFlight = false
     let rerun = false
     let warnedMissingBaseURL = false
@@ -720,18 +664,19 @@ export default Plugin.define({
       }
       inFlight = true
       try {
-        const { connection, apiKey, baseURL } = await activeCredential()
-        if (!connection || !apiKey || !baseURL) {
-          if (connection && apiKey && !baseURL && !warnedMissingBaseURL) {
+        const { connection: active, apiKey, baseURL } = await activeCredential()
+        if (!active || !apiKey || !baseURL) {
+          if (active && apiKey && !baseURL && !warnedMissingBaseURL) {
             warnedMissingBaseURL = true
             console.error(
               `[${PLUGIN_ID}] missing base URL: connect again through /connect or set ${BASE_URL_ENV}`,
             )
           }
-          if (source.models.length > 0 || source.connection || source.baseURL !== fallbackBaseURL) {
-            source.models = []
-            source.connection = undefined
-            source.baseURL = fallbackBaseURL
+          if (connection) {
+            chat = []
+            images = []
+            connection = undefined
+            providerURL = fallbackBaseURL
             lastSignature = ""
             await ctx.provider.reload()
           }
@@ -739,7 +684,7 @@ export default Plugin.define({
         }
         warnedMissingBaseURL = false
 
-        let models: Model.Info[]
+        let models
         try {
           models = await loadModels(apiKey, baseURL)
         } catch (error) {
@@ -749,29 +694,17 @@ export default Plugin.define({
 
         const signature = JSON.stringify([
           baseURL,
-          connection.type,
-          connection.type === "credential" ? connection.id : connection.name,
+          active.type,
+          active.type === "credential" ? active.id : active.name,
           apiKey,
-          models.map((model) => [
-            String(model.id),
-            String(model.modelID),
-            model.type,
-            model.name,
-            model.package,
-            model.settings,
-            model.experimental,
-            model.cost,
-            model.limit.context,
-            model.capabilities.input,
-            model.capabilities.output,
-            model.variants.map((variant) => [String(variant.id), variant.settings, variant.body, variant.headers]),
-          ]),
+          models,
         ])
         if (signature === lastSignature) return
 
-        source.models = models
-        source.connection = connection
-        source.baseURL = baseURL
+        chat = models.chat
+        images = models.images
+        connection = active
+        providerURL = baseURL
         lastSignature = signature
         await ctx.provider.reload()
       } finally {
@@ -788,10 +721,14 @@ export default Plugin.define({
     const controller = new AbortController()
     void (async () => {
       try {
-        for await (const _event of ctx.event.subscribe({
-          types: ["credential.updated", "credential.switched", "integration.updated"],
+        for await (const event of ctx.event.subscribe({
+          types: ["credential.updated", "credential.switched", "integration.updated", "form.replied"],
           signal: controller.signal,
         })) {
+          if (event.type === "form.replied") {
+            void handleImageFormReply(event.data)
+            continue
+          }
           void refresh()
         }
       } catch (error) {

@@ -1,34 +1,26 @@
-[English](https://github.com/WuShFeng/opencode-sub2api/blob/main/README.md) | [中文](https://github.com/WuShFeng/opencode-sub2api/blob/main/README.zh-CN.md)
+[中文](./README.zh-CN.md)
 
 # opencode-sub2api
 
-[OpenCode V2](https://opencode.ai/docs/) provider plugin for [Sub2API](https://github.com/Wei-Shaw/sub2api) gateways.
+Use [Sub2API](https://github.com/Wei-Shaw/sub2api) chat and image models in [OpenCode V2](https://opencode.ai/docs/).
 
 ## Installation
 
 ```sh
-npm install opencode-sub2api
+opencode plugin add opencode-sub2api@latest
 ```
 
-Add to `opencode.jsonc` in the project root:
+For a single project, add `"opencode-sub2api@latest"` to the `plugins` array in `opencode.jsonc` instead.
 
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["./node_modules/opencode-sub2api"]
-}
-```
+## Connect
 
-For a global install, run `opencode plugin add opencode-sub2api@latest` to skip the two steps above.
+Run `/connect`, choose **Sub2API → Sub2API API Key**, then enter your gateway URL (e.g. `https://api.example.com/v1`) and API key.
 
-## Usage
+To skip `/connect`, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode server.
 
-1. In OpenCode, run `/connect` and choose **Sub2API → Sub2API API Key**.
-2. Enter the gateway URL (for example `https://api.example.com/v1`) and **API Key**.
-3. Run `/models` and select a model under `sub2api/`.
+## Choose a model
 
-Reasoning effort and speed tiers come from `supported_reasoning_levels` and `service_tiers` returned by the gateway's `GET /v1/models?format=codex`.
+- `/models` — Choose a chat model under `sub2api/`. The gateway supplies reasoning levels and speed tiers when available.
+- `/image` — Choose an image model, or switch directly with `/image <model-id>`. The plugin defaults to the newest available model and remembers your selection.
 
-## Optional configuration
-
-- **Environment variables**: set `SUB2API_BASE_URL` and `SUB2API_API_KEY` for the OpenCode server process to skip `/connect`.
+On Desktop 2.6+, enable **Sub2API** in **Settings → Extensions → Plugins** for a searchable picker. You can also open it from the command palette with **Select Sub2API image model**.

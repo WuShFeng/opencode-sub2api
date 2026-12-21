@@ -599,19 +599,10 @@ export default Plugin.define({
     await ctx.command.transform((editor) => {
       editor.add({
         name: "image",
-        description: "Switch the Sub2API image generation model: /image [model]",
+        description: "Select a Sub2API image model",
         execute: async ({ sessionID, prompt }) => {
-          const text = prompt.text.trim()
+          if (prompt.text.trim()) throw new Error("Use /image without arguments to choose a model")
           if (!images.length) throw new Error("No Sub2API image models are available")
-          if (text && text.toLowerCase() !== "list") {
-            const requested = text.toLowerCase().replace(/^sub2api\//, "")
-            const match = images.find((model) => model.id.toLowerCase() === requested)
-            if (!match) {
-              const choices = images.map((model) => model.id).join(", ")
-              throw new Error(`Unknown Sub2API image model "${text}". Available: ${choices}`)
-            }
-            return setPreferredImageModel(match.id)
-          }
           const current = images.find((model) => model.id === preferredImageModel) ?? images[0]
           await ctx.session.form.create({
             sessionID,

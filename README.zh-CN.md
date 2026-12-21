@@ -14,13 +14,15 @@ opencode plugin add opencode-sub2api@latest
 
 ## 连接
 
-运行 `/connect`，选择 **Sub2API → Sub2API API Key**，填写网关地址（如 `https://api.example.com/v1`）和 API Key。
+运行 `/connect`，选择 **Sub2API → Sub2API API Key**，填写账号别名（选填，如「公司账号」）、网关地址（如 `https://api.example.com/v1`）和 API Key。别名留空时使用 OpenCode 默认名称，之后也可以在 OpenCode 中重命名。
+
+再次运行 `/connect` 可添加更多账号，包括同一网关下的不同账号。连接成功后，TUI 或 Desktop 插件会将别名应用到新账号。在 Desktop 2.6+ 中，请在连接前到 **设置 → 扩展 → 插件** 启用 **Sub2API**，以使用账号别名和可搜索的生图模型选择器。
 
 也可以为 OpenCode 服务进程设置 `SUB2API_BASE_URL` 和 `SUB2API_API_KEY`，跳过 `/connect`。
 
 ## 选择模型
 
-- `/models`：选择 `sub2api/` 下的聊天模型。网关支持时，还可选择思考强度和加速档位。
-- `/image`：从列表中选择生图模型。插件默认使用最新的可用模型，并记住你的选择。
+- `/models`：选择 `sub2api/` 下的聊天模型。基础模型列表优先加载，更多思考强度、Fast 等加速档位及预估价格在后台更新。
+- `/image`：从列表中选择生图模型。插件默认使用最新的可用模型，并按账号记住你的选择。
 
-在 Desktop 2.6+ 的 **设置 → 扩展 → 插件** 中启用 **Sub2API**，即可使用可搜索的弹窗。
+每个项目都会直接从网关获取当前账号的模型能力和计费倍率。打开新项目或切换账号后，需要等网关返回模型能力信息，才能选择依赖这些信息的加速档位和思考强度。

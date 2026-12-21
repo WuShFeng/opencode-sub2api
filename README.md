@@ -14,13 +14,15 @@ For a single project, add `"opencode-sub2api@latest"` to the `plugins` array in 
 
 ## Connect
 
-Run `/connect`, choose **Sub2API → Sub2API API Key**, then enter your gateway URL (e.g. `https://api.example.com/v1`) and API key.
+Run `/connect`, choose **Sub2API → Sub2API API Key**, then enter an optional account alias (e.g. `Work`), your gateway URL (e.g. `https://api.example.com/v1`) and API key. Leave the alias blank for OpenCode's default name. You can rename accounts later in OpenCode.
+
+Repeat `/connect` for additional accounts, even on the same gateway. The TUI or Desktop plugin applies the alias to the new account after connection. On Desktop 2.6+, enable **Sub2API** in **Settings → Extensions → Plugins** before connecting to use aliases and the searchable image picker.
 
 To skip `/connect`, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode server.
 
 ## Choose a model
 
-- `/models` — Choose a chat model under `sub2api/`. The gateway supplies reasoning levels and speed tiers when available.
-- `/image` — Choose an image model from the list. The plugin defaults to the newest available model and remembers your selection.
+- `/models` — Choose a chat model under `sub2api/`. The base list loads first. Additional reasoning levels, speeds such as Fast, and estimated prices update in the background.
+- `/image` — Choose an image model from the list. The plugin defaults to the newest available model and remembers your selection per account.
 
-On Desktop 2.6+, enable **Sub2API** in **Settings → Extensions → Plugins** for a searchable picker.
+Each project loads the active account's capabilities and billing multiplier directly from the gateway. After opening a project or switching accounts, wait for the gateway to respond before selecting a speed or reasoning level that requires its manifest.

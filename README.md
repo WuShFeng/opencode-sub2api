@@ -10,17 +10,17 @@ Use [Sub2API](https://github.com/Wei-Shaw/sub2api) chat and image models in [Ope
 opencode plugin add opencode-sub2api@latest
 ```
 
-For a single project, add `"opencode-sub2api@latest"` to the `plugins` array in `opencode.jsonc` instead.
+For one project only, add `"opencode-sub2api@latest"` to `plugins` in the project's `opencode.jsonc` instead.
 
 ## Connect
 
-Run `/connect`, choose **Sub2API → Sub2API API Key**, then enter your gateway URL (e.g. `https://api.example.com/v1`) and API key.
+**Desktop 2.6+:** Enable **Sub2API** in **Settings → Extensions → Plugins** before connecting to use account aliases and image model search.
 
-To skip `/connect`, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode server.
+Run `/connect`, choose **Sub2API → Sub2API API Key**, and enter your gateway URL (e.g. `https://api.example.com/v1`) and API key. Optionally name the account. Repeat for additional accounts.
+
+Alternatively, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode server.
 
 ## Choose a model
 
-- `/models` — Choose a chat model under `sub2api/`. The gateway supplies reasoning levels and speed tiers when available.
-- `/image` — Choose an image model from the list. The plugin defaults to the newest available model and remembers your selection.
-
-On Desktop 2.6+, enable **Sub2API** in **Settings → Extensions → Plugins** for a searchable picker.
+- `/models` — Choose a chat model under `sub2api/`. Options like `max` and Fast appear once the gateway reports support.
+- `/image` — Choose an image model. The plugin defaults to the newest available model and remembers your choice per account.

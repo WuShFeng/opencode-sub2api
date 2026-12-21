@@ -10,17 +10,17 @@
 opencode plugin add opencode-sub2api@latest
 ```
 
-如需仅在当前项目启用，可跳过上面的命令，直接将 `"opencode-sub2api@latest"` 加入项目 `opencode.jsonc` 的 `plugins` 数组。
+只在当前项目使用？跳过上述命令，将 `"opencode-sub2api@latest"` 加入项目 `opencode.jsonc` 的 `plugins` 数组。
 
 ## 连接
 
-运行 `/connect`，选择 **Sub2API → Sub2API API Key**，填写网关地址（如 `https://api.example.com/v1`）和 API Key。
+**Desktop 2.6+**：连接前在 **设置 → 扩展 → 插件** 启用 **Sub2API**，以使用账号别名和生图模型搜索。
 
-也可以为 OpenCode 服务进程设置 `SUB2API_BASE_URL` 和 `SUB2API_API_KEY`，跳过 `/connect`。
+运行 `/connect`，选择 **Sub2API → Sub2API API Key**，填写网关地址（如 `https://api.example.com/v1`）和 API Key。可为账号设置别名，重复此步骤即可添加多个账号。
+
+也可在 OpenCode 服务端设置 `SUB2API_BASE_URL` 和 `SUB2API_API_KEY`。
 
 ## 选择模型
 
-- `/models`：选择 `sub2api/` 下的聊天模型。网关支持时，还可选择思考强度和加速档位。
-- `/image`：从列表中选择生图模型。插件默认使用最新的可用模型，并记住你的选择。
-
-在 Desktop 2.6+ 的 **设置 → 扩展 → 插件** 中启用 **Sub2API**，即可使用可搜索的弹窗。
+- `/models`：选择 `sub2api/` 下的聊天模型。插件会在后台加载网关支持的 `max`、Fast 等档位。
+- `/image`：选择生图模型，默认使用最新可用模型，按账号记住选择。

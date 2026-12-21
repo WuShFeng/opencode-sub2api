@@ -837,7 +837,7 @@ export default Plugin.define({
                 options: [
                   {
                     value: "auto",
-                    label: "Auto (newest)",
+                    label: `Auto (${String(images[0].id)})`,
                     description: "Automatically use the newest image model",
                   },
                   ...images.map((model) => {

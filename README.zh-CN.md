@@ -1,41 +1,24 @@
-[English](https://github.com/WuShFeng/opencode-sub2api/blob/main/README.md) | [中文](https://github.com/WuShFeng/opencode-sub2api/blob/main/README.zh-CN.md)
+[English](./README.md)
 
 # opencode-sub2api
 
-[OpenCode V2](https://opencode.ai/docs/) 的 [Sub2API](https://github.com/Wei-Shaw/sub2api) 网关插件。
+在 [OpenCode V2](https://opencode.ai/docs/) 中使用 [Sub2API](https://github.com/Wei-Shaw/sub2api) 的聊天和生图模型。
 
 ## 安装
 
 ```sh
-npm install opencode-sub2api
+opencode plugin add opencode-sub2api@latest
 ```
 
-在项目根目录的 `opencode.jsonc` 中添加：
+如需仅在当前项目启用，可跳过上面的命令，直接将 `"opencode-sub2api@latest"` 加入项目 `opencode.jsonc` 的 `plugins` 数组。
 
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["./node_modules/opencode-sub2api"]
-}
-```
+## 连接
 
-如需全局安装，直接运行 `opencode plugin add opencode-sub2api@latest`，跳过以上两步。
+运行 `/connect`，选择 **Sub2API → Sub2API API Key**，填写网关地址（如 `https://api.example.com/v1`）和 API Key。
 
-## 使用
+也可以为 OpenCode 服务进程设置 `SUB2API_BASE_URL` 和 `SUB2API_API_KEY`，跳过 `/connect`。
 
-1. 在 OpenCode 中输入 `/connect`，选择 **Sub2API → Sub2API API Key**。
-2. 填写网关地址（如 `https://api.example.com/v1`）和 **API Key**。
-3. 输入 `/models`，选择 `sub2api/` 下的模型。
+## 选择模型
 
-思考强度和加速档位分别来自网关 `GET /v1/models?format=codex` 返回的 `supported_reasoning_levels` 和 `service_tiers`。
-
-## 生图模型切换
-
-默认会自动选择最新的可用生图模型。`/image` 注册为服务端命令，TUI、Desktop 和通过 server API/CLI 调用都可用：
-
-- `/image`：打开生图模型选择器。
-- `/image <model-id>`：直接切换到指定的 Sub2API 生图模型。
-
-## 可选配置
-
-- **环境变量**：为 OpenCode 服务进程设置 `SUB2API_BASE_URL` 和 `SUB2API_API_KEY`，可跳过 `/connect`。
+- `/models`：选择 `sub2api/` 下的聊天模型。网关支持时，还可选择思考强度和加速档位。
+- `/image`：选择生图模型，也可用 `/image <模型 ID>` 直接切换。插件默认使用最新的可用模型，并记住你的选择。

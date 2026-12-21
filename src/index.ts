@@ -1,5 +1,6 @@
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { accountUpdates, imagePreferenceKey } from "./accounts.js"
+import { codexVersion } from "./codex.js"
 
 const PLUGIN_ID = "sub2api.provider"
 const PROVIDER_ID = "sub2api"
@@ -661,6 +662,10 @@ export default Plugin.define({
           headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
           signal: requestSignal,
         })
+        if (path === "/sub2api/billing" && res.status === 404) {
+          await res.body?.cancel()
+          return { effective_rate_multiplier: 1 }
+        }
         if (!res.ok) {
           const detail = await res.text().catch(() => "")
           throw new Error(`GET ${path} failed: HTTP ${res.status}${detail ? ` ${detail.slice(0, 200)}` : ""}`)
@@ -720,13 +725,19 @@ export default Plugin.define({
         }
       }
 
+      const loadManifest = async () => {
+        const version = await codexVersion()
+        signal.throwIfAborted()
+        return get(`/models?format=codex&client_version=${version}`)
+      }
+
       const start = () => {
         if (pending.has("/models")) return
         round = newRound()
         const list = request("/models", loadList, (models) => {
           round.listed = models
         })
-        void request("/models?format=codex", () => get("/models?format=codex"), (value) => {
+        void request("/models?format=codex", loadManifest, (value) => {
           const models = indexModels(value, "models")
           if (!models.size) throw new Error("empty Codex manifest")
           round.manifest = models

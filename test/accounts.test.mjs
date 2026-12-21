@@ -10,7 +10,7 @@ const manifest = {
   models: [{ slug: "gpt-test", supported_reasoning_levels: ["high", "max"], service_tiers: [{ id: "priority" }] }],
 }
 
-async function fixture(t) {
+async function fixture(t, registry = () => Response.json({ version: "0.180.1" })) {
   const accounts = new Map()
   const requests = []
   const aliases = []
@@ -19,13 +19,18 @@ async function fixture(t) {
   const events = new ReadableStream({ start(controller) { send = (event) => controller.enqueue(event) } })
   t.mock.timers.enable({ apis: ["setInterval"] })
   t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "https://registry.npmjs.org/@openai%2Fcodex/latest") return registry()
     if (url.startsWith("https://models.dev/")) {
       const text = { input: { price: 2 }, output: { price: 3 } }
       return Response.json({ models: { "gpt-test": { cost: { text } } } })
     }
     const { promise, resolve } = Promise.withResolvers()
     // Intentionally allow responses after abort to exercise stale-result protection.
-    requests.push({ path: url.slice(gateway.length), signal: options.signal, reply: (data) => resolve(Response.json(data)) })
+    requests.push({
+      path: url.slice(gateway.length),
+      signal: options.signal,
+      reply: (data, status = 200) => resolve(Response.json(data, { status })),
+    })
     return promise
   })
   const cleanup = await plugin.setup({
@@ -49,6 +54,8 @@ async function fixture(t) {
   const notify = (id, type = "credential.updated") => send({ type, data: { integrationID: "sub2api", credentialID: id } })
   return {
     accounts, aliases, notify, requests, storage,
+    manifests: () => requests.filter((r) => r.path.startsWith("/models?")),
+    billing: () => requests.filter((r) => r.path === "/sub2api/billing"),
     async switchTo(id) {
       active = id
       if (!accounts.has(id)) {
@@ -74,11 +81,28 @@ async function fixture(t) {
   }
 }
 
+test("registry lookup only delays the manifest and ignores a missing billing endpoint", async (t) => {
+  const registry = Promise.withResolvers()
+  const f = await fixture(t, () => registry.promise)
+  const errors = t.mock.method(console, "error", () => {})
+  await f.switchTo("a")
+  f.requests[0].reply(list)
+  f.billing()[0].reply({}, 404)
+  await setImmediate()
+  assert.equal(f.model().cost[0].input, 2)
+  assert.equal(f.manifests().length, 0)
+  await f.switchTo("b")
+  registry.resolve(Response.json({ version: "0.180.1" }))
+  await setImmediate()
+  assert.deepEqual(f.manifests().map((r) => r.path), ["/models?format=codex&client_version=0.180.1"])
+  assert.equal(f.manifests()[0].signal.aborted, false)
+  assert.equal(errors.mock.callCount(), 0)
+})
+
 test("slow metadata augments the list independently, including across refresh ticks", async (t) => {
   const f = await fixture(t)
   await f.switchTo("a")
-  const [models, codex, billing] = f.requests
-  models.reply(list)
+  f.requests[0].reply(list)
   await setImmediate()
   assert.equal(f.model().variants.length, 4)
   assert.equal(f.model().cost[0].input, 2)
@@ -86,10 +110,10 @@ test("slow metadata augments the list independently, including across refresh ti
   await setImmediate()
   assert.deepEqual(f.requests.slice(3).map((r) => r.path), ["/models"])
   f.requests[3].reply(list)
-  codex.reply(manifest)
+  f.manifests()[0].reply(manifest)
   await setImmediate()
   assert.deepEqual(f.model("gpt-test-fast").variants.map((v) => v.id), ["high", "max"])
-  billing.reply({ effective_rate_multiplier: 1.5 })
+  f.billing()[0].reply({ effective_rate_multiplier: 1.5 })
   await setImmediate()
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
   t.mock.timers.tick(5000)
@@ -97,7 +121,7 @@ test("slow metadata augments the list independently, including across refresh ti
   f.requests[4].reply(list)
   await setImmediate()
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
-  f.requests[5].reply({ models: [{ slug: "gpt-test", supported_reasoning_levels: ["low"] }] })
+  f.manifests()[1].reply({ models: [{ slug: "gpt-test", supported_reasoning_levels: ["low"] }] })
   await setImmediate()
   assert.equal(f.model("gpt-test-fast"), undefined)
   assert.equal(f.requests.length, 7)
@@ -117,12 +141,12 @@ test("accounts on one gateway isolate aliases, late responses and image selectio
   await f.switchTo("b")
   assert.equal(f.model(), undefined)
   assert.ok(f.requests[1].signal.aborted && f.requests[2].signal.aborted)
-  f.requests[4].reply({ models: [{ slug: "gpt-test", supported_reasoning_levels: ["low"] }] })
-  f.requests[5].reply({ effective_rate_multiplier: 2 })
+  f.manifests()[1].reply({ models: [{ slug: "gpt-test", supported_reasoning_levels: ["low"] }] })
+  f.billing()[1].reply({ effective_rate_multiplier: 2 })
   f.requests[3].reply(list)
   await setImmediate()
-  f.requests[1].reply(manifest)
-  f.requests[2].reply({ effective_rate_multiplier: 5 })
+  f.manifests()[0].reply(manifest)
+  f.billing()[0].reply({ effective_rate_multiplier: 5 })
   await f.choose("gpt-image-1") // stale form from account A
   assert.equal(f.model("gpt-test-fast"), undefined)
   assert.equal(f.model().cost[0].input, 4)

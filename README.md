@@ -26,3 +26,5 @@ To skip `/connect`, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode
 - `/image` — Choose an image model from the list. The plugin defaults to the newest available model and remembers your selection per account.
 
 Each project loads the active account's capabilities and billing multiplier directly from the gateway. After opening a project or switching accounts, wait for the gateway to respond before selecting a speed or reasoning level that requires its manifest.
+
+Some gateways use `client_version` to decide which capabilities to advertise. The plugin looks up the latest stable `@openai/codex` version on npm without sending gateway credentials. It keeps the version in memory for 24 hours and falls back to `0.179.0` if the lookup fails or takes longer than 5 seconds. Gateways that return HTTP 404 for `/sub2api/billing` use a multiplier of 1 for price estimates.

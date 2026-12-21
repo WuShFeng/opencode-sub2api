@@ -29,6 +29,14 @@ npm install opencode-sub2api
 
 思考强度和加速档位分别来自网关 `GET /v1/models?format=codex` 返回的 `supported_reasoning_levels` 和 `service_tiers`。
 
+## 生图模型切换
+
+默认会自动选择最新的可用生图模型。`/image` 注册为服务端命令，TUI、Desktop 和通过 server API/CLI 调用都可用：
+
+- `/image`：打开生图模型选择器。
+- `/image <model-id>`：直接切换到指定的 Sub2API 生图模型。
+- `/image auto`：恢复自动选择最新模型。
+
 ## 可选配置
 
 - **环境变量**：为 OpenCode 服务进程设置 `SUB2API_BASE_URL` 和 `SUB2API_API_KEY`，可跳过 `/connect`。

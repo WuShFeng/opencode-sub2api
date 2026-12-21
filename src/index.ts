@@ -17,6 +17,7 @@ const GOOGLE_PACKAGE = "@opencode/ai/providers/google"
 const DEFAULT_IMAGE_MODELS = ["gpt-image-2"]
 const MODELS_DEV_PROVIDERS_URL = "https://models.dev/experimental/v2.0/providers"
 const MODELS_DEV_CACHE_MS = 600_000
+const IMAGE_MODEL_STORAGE_KEY = "imageModel"
 
 type Protocol = "responses" | "chat" | "anthropic" | "google"
 
@@ -40,26 +41,11 @@ type RemoteModel = {
   max_context_window?: unknown
 }
 
-type RemoteManifestModel = {
+type RemoteManifestModel = RemoteModel & {
   slug?: unknown
-  id?: unknown
-  display_name?: unknown
-  name?: unknown
   supported_reasoning_levels?: unknown
   service_tiers?: unknown
-  context_window?: unknown
-  max_context_window?: unknown
   input_modalities?: unknown
-  owned_by?: unknown
-  created?: unknown
-  created_at?: unknown
-  release_date?: unknown
-}
-
-type ImageModelCandidate = {
-  id: string
-  label: string
-  released: number
 }
 
 type ServiceTier = {
@@ -101,15 +87,9 @@ function parseBaseURL(input: unknown): string | undefined {
   return raw
 }
 
-function isImageModelId(id: string) {
-  const name = id.toLowerCase()
-  return /^(?:gpt-image-|chatgpt-image|dall-e-)/.test(name)
-}
-
-function isRemoteImageModel(item: RemoteModel) {
-  if (typeof item.id === "string" && isImageModelId(item.id.trim())) return true
-  const type = typeof item.type === "string" ? item.type.toLowerCase() : ""
-  return type === "image" || type === "images" || type === "image_generation"
+function isRemoteImageModel(id: string, item: RemoteModel) {
+  if (/^(?:gpt-image-|chatgpt-image|dall-e-)/i.test(id)) return true
+  return typeof item.type === "string" && /^(?:images?|image_generation)$/i.test(item.type)
 }
 
 function detectProtocol(id: string, ownedBy?: unknown, inManifest = false): Protocol {
@@ -156,13 +136,7 @@ function uniqueStrings(values: readonly unknown[]): string[] {
   return result
 }
 
-function normalizeEffortOverride(input: unknown): string[] | undefined {
-  if (input === false) return []
-  if (!Array.isArray(input)) return undefined
-  return uniqueStrings(input)
-}
-
-function normalizeImageOverride(input: unknown): string[] | undefined {
+function normalizeListOverride(input: unknown): string[] | undefined {
   if (input === false) return []
   if (!Array.isArray(input)) return undefined
   return uniqueStrings(input)
@@ -209,6 +183,13 @@ function positiveInt(value: unknown) {
   return Number.isFinite(number) && number > 0 ? Math.floor(number) : undefined
 }
 
+function firstPositive(...values: unknown[]) {
+  for (const value of values) {
+    const number = positiveInt(value)
+    if (number !== undefined) return number
+  }
+}
+
 function effortVariants(efforts: readonly string[], protocol: Protocol): Model.Info["variants"] {
   return efforts.map((effort) => {
     const id = Model.VariantID.make(effort)
@@ -244,9 +225,9 @@ function effortVariants(efforts: readonly string[], protocol: Protocol): Model.I
   })
 }
 
-function modelLabel(item: { display_name?: unknown; name?: unknown }, fallback: string) {
-  if (typeof item.display_name === "string" && item.display_name.trim()) return item.display_name.trim()
-  if (typeof item.name === "string" && item.name.trim()) return item.name.trim()
+function modelLabel(item: RemoteModel | undefined, fallback: string) {
+  if (typeof item?.display_name === "string" && item.display_name.trim()) return item.display_name.trim()
+  if (typeof item?.name === "string" && item.name.trim()) return item.name.trim()
   return fallback
 }
 
@@ -266,50 +247,51 @@ function priceNumber(value: unknown): number | undefined {
 }
 
 function parseTimestamp(value: unknown): number | undefined {
-  if (typeof value === "number") {
-    if (!Number.isFinite(value) || value <= 0) return undefined
-    const ms = value < 1_000_000_000_000 ? value * 1000 : value
-    return Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : undefined
-  }
-  if (typeof value !== "string") return undefined
-  const raw = value.trim()
-  if (!raw) return undefined
-  if (/^\d+(?:\.\d+)?$/.test(raw)) return parseTimestamp(Number(raw))
-  const parsed = Date.parse(raw)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+  if (typeof value !== "number" && typeof value !== "string") return undefined
+  const timestamp = Number(value)
+  if (Number.isNaN(timestamp) && typeof value === "string") return positiveInt(Date.parse(value))
+  return positiveInt(timestamp < 1_000_000_000_000 ? timestamp * 1000 : timestamp)
 }
 
-function versionInfo(id: string) {
-  const cleaned = id
-    .toLowerCase()
-    .replace(/(?:19|20)\d{2}[-_.]?\d{2}[-_.]?\d{2}/g, "")
-  const tokens = cleaned.split(/[-_/@:]+/).filter(Boolean)
-  for (let index = 0; index < tokens.length; index++) {
-    const match = /^v?(\d+(?:\.\d+)*)$/.exec(tokens[index])
-    if (!match) continue
-    const version = match[1].split(".").map(Number)
-    if (version.length === 1 && version[0] >= 1900 && version[0] <= 2100) continue
-    return { family: tokens.slice(0, index).join("-"), version }
+function firstTimestamp(...values: unknown[]) {
+  for (const value of values) {
+    const timestamp = parseTimestamp(value)
+    if (timestamp !== undefined) return timestamp
   }
-  return { family: cleaned, version: [] as number[] }
-}
-
-function compareImageModels(left: ImageModelCandidate, right: ImageModelCandidate) {
-  if (left.released !== right.released) return right.released - left.released
-  const leftVersion = versionInfo(left.id)
-  const rightVersion = versionInfo(right.id)
-  if (leftVersion.family === rightVersion.family) {
-    if (leftVersion.version.length === 0 && rightVersion.version.length > 0) return 1
-    if (rightVersion.version.length === 0 && leftVersion.version.length > 0) return -1
-    const length = Math.max(leftVersion.version.length, rightVersion.version.length)
-    for (let index = 0; index < length; index++) {
-      const diff = (leftVersion.version[index] ?? 0) - (rightVersion.version[index] ?? 0)
-      if (diff !== 0) return -diff
-    }
-  }
-  if (left.id < right.id) return -1
-  if (left.id > right.id) return 1
   return 0
+}
+
+const versionOrder = new Intl.Collator("en", { numeric: true })
+
+function imageVersion(id: string) {
+  // Ignore snapshot dates when comparing versions within a model family.
+  const name = id.toLowerCase().replace(/(?:19|20)\d{2}[-_.]?\d{2}[-_.]?\d{2}/g, "")
+  const match = /^(.+?)[-_/@:]+v?(\d+(?:\.\d+)*)(?:[-_/@:]|$)/.exec(name)
+  return match ? { family: match[1], version: match[2] } : { family: name, version: "" }
+}
+
+function compareImageModels(left: Model.Info, right: Model.Info) {
+  const byDate = right.time.released - left.time.released
+  if (byDate) return byDate
+  const a = imageVersion(left.id)
+  const b = imageVersion(right.id)
+  return (
+    a.family.localeCompare(b.family, "en") ||
+    versionOrder.compare(b.version, a.version) ||
+    left.id.localeCompare(right.id, "en")
+  )
+}
+
+function withPreferredImageModel(models: readonly Model.Info[], preferredID: string | undefined) {
+  if (!preferredID) return models
+  const images = models.filter((model) => model.type === "image")
+  if (!images.some((model) => String(model.id) === preferredID)) return models
+  const released = Math.max(0, ...images.map((model) => model.time.released)) + 1
+  return models.map((model) =>
+    model.type === "image" && String(model.id) === preferredID
+      ? { ...model, time: { ...model.time, released } }
+      : model,
+  )
 }
 
 function cacheWritePrice(value: unknown): number | undefined {
@@ -482,8 +464,8 @@ export default Plugin.define({
   async setup(ctx) {
     const options = (ctx.options ?? {}) as Sub2APIOptions
     const refreshMs = normalizeRefreshMs(options.refreshMs)
-    const effortOverride = normalizeEffortOverride(options.efforts)
-    const imageOverride = normalizeImageOverride(options.imageModels)
+    const effortOverride = normalizeListOverride(options.efforts)
+    const imageOverride = normalizeListOverride(options.imageModels)
     const presetBaseURL = parseBaseURL(options.baseURL)
     const envBaseURL = parseBaseURL(process.env[BASE_URL_ENV])
     const fallbackBaseURL = presetBaseURL ?? envBaseURL
@@ -521,6 +503,14 @@ export default Plugin.define({
       })
     })
 
+    let preferredImageModel: string | undefined
+    try {
+      const stored = await ctx.storage.get(IMAGE_MODEL_STORAGE_KEY)
+      if (typeof stored === "string" && stored.trim()) preferredImageModel = stored.trim()
+    } catch (error) {
+      console.error(`[${PLUGIN_ID}] failed to load image model preference:`, error)
+    }
+
     type ActiveConnection = Awaited<ReturnType<typeof ctx.integration.connection.active>>
     const source: { models: Model.Info[]; connection: ActiveConnection; baseURL: string | undefined } = {
       models: [],
@@ -528,6 +518,7 @@ export default Plugin.define({
       baseURL: fallbackBaseURL,
     }
     let lastSignature = ""
+    let disposed = false
 
     await ctx.provider.transform((editor) => {
       editor.add({
@@ -538,7 +529,7 @@ export default Plugin.define({
           package: OPENAI_RESPONSES_PACKAGE,
           settings: source.baseURL ? { baseURL: source.baseURL } : {},
         },
-        models: source.models,
+        models: withPreferredImageModel(source.models, preferredImageModel),
         sourceConnection: source.connection,
       })
     })
@@ -625,19 +616,16 @@ export default Plugin.define({
         }
         return undefined
       }
-      const imageReleaseTime = (id: string, item?: RemoteModel, info?: RemoteManifestModel): number => {
-        const ownedBy = item?.owned_by ?? info?.owned_by
-        return (
-          modelDevReleaseTime(id, ownedBy) ??
-          parseTimestamp(item?.release_date) ??
-          parseTimestamp(info?.release_date) ??
-          parseTimestamp(item?.created) ??
-          parseTimestamp(info?.created) ??
-          parseTimestamp(item?.created_at) ??
-          parseTimestamp(info?.created_at) ??
-          0
+      const imageReleaseTime = (id: string, item?: RemoteModel, info?: RemoteManifestModel) =>
+        firstTimestamp(
+          modelDevReleaseTime(id, item?.owned_by ?? info?.owned_by),
+          item?.release_date,
+          info?.release_date,
+          item?.created,
+          info?.created,
+          item?.created_at,
+          info?.created_at,
         )
-      }
 
       const seen = new Set<string>()
       const buildImage = (id: string, label: string, released: number): Model.Info => {
@@ -659,11 +647,7 @@ export default Plugin.define({
           },
         }
       }
-      const build = (
-        id: string,
-        label: string,
-        item?: { owned_by?: unknown; context_window?: unknown; max_context_window?: unknown },
-      ): Model.Info => {
+      const build = (id: string, label: string, item?: RemoteModel): Model.Info => {
         const info = manifest.get(id)
         const protocol = detectProtocol(id, item?.owned_by, info !== undefined)
         const effortSource = effortOverride ?? manifestEfforts(info) ?? DEFAULT_EFFORTS
@@ -671,11 +655,12 @@ export default Plugin.define({
         const inputs = Array.isArray(info?.input_modalities)
           ? uniqueStrings(info.input_modalities as readonly unknown[])
           : []
-        const context =
-          positiveInt(info?.context_window) ??
-          positiveInt(item?.context_window) ??
-          positiveInt(info?.max_context_window) ??
-          positiveInt(item?.max_context_window)
+        const context = firstPositive(
+          info?.context_window,
+          item?.context_window,
+          info?.max_context_window,
+          item?.max_context_window,
+        )
         const protocolSettings =
           protocol === "anthropic"
             ? { package: ANTHROPIC_PACKAGE }
@@ -695,19 +680,6 @@ export default Plugin.define({
         }
       }
 
-      const detectedImageIDs = uniqueStrings(
-        listed
-          .filter((item) => item && typeof item.id === "string" && isRemoteImageModel(item))
-          .map((item) => item.id as string),
-      )
-      const imageModelIDs =
-        imageOverride !== undefined
-          ? imageOverride
-          : detectedImageIDs.length > 0
-            ? detectedImageIDs
-            : DEFAULT_IMAGE_MODELS
-      const imageModels = new Set(imageModelIDs)
-
       const listedByID = new Map<string, RemoteModel>()
       const listedIDs = new Set<string>()
       for (const item of listed) {
@@ -716,16 +688,20 @@ export default Plugin.define({
         listedIDs.add(id)
         if (!listedByID.has(id)) listedByID.set(id, item)
       }
-      const imageCandidates = imageModelIDs
-        .map((id): ImageModelCandidate => {
+      const detectedImageIDs = [...listedByID]
+        .filter(([id, item]) => isRemoteImageModel(id, item))
+        .map(([id]) => id)
+      const imageModelIDs = imageOverride ?? (detectedImageIDs.length ? detectedImageIDs : DEFAULT_IMAGE_MODELS)
+      const imageModels = new Set(imageModelIDs)
+      const imageInfos = imageModelIDs
+        .map((id) => {
           const listedItem = listedByID.get(id)
           const manifestItem = manifest.get(id)
-          const label = listedItem
-            ? modelLabel(listedItem, id)
-            : manifestItem
-              ? modelLabel(manifestItem, id)
-              : id
-          return { id, label, released: imageReleaseTime(id, listedItem, manifestItem) }
+          return buildImage(
+            id,
+            modelLabel(listedItem ?? manifestItem, id),
+            imageReleaseTime(id, listedItem, manifestItem),
+          )
         })
         .sort(compareImageModels)
       const speedModels = (base: Model.Info, item?: { owned_by?: unknown }): Model.Info[] => {
@@ -762,23 +738,17 @@ export default Plugin.define({
       }
 
       const models: Model.Info[] = []
-      let listedProduced = false
-      for (const item of listed) {
-        if (!item || typeof item.id !== "string") continue
-        const id = item.id.trim()
-        if (!id || seen.has(id)) continue
+      for (const [id, item] of listedByID) {
         if (imageModels.has(id)) {
           seen.add(id)
-          listedProduced = true
           continue
         }
-        if (isRemoteImageModel(item)) continue
+        if (isRemoteImageModel(id, item)) continue
         seen.add(id)
-        listedProduced = true
         const model = build(id, modelLabel(item, id), item)
         models.push(model, ...speedModels(model, item))
       }
-      if (!listedProduced) {
+      if (models.length === 0) {
         for (const [id, item] of manifest) {
           if (seen.has(id) || imageModels.has(id)) continue
           seen.add(id)
@@ -786,12 +756,105 @@ export default Plugin.define({
           models.push(model, ...speedModels(model, item))
         }
       }
-      for (const candidate of imageCandidates) {
-        if (!seen.has(candidate.id)) seen.add(candidate.id)
-        models.push(buildImage(candidate.id, candidate.label, candidate.released))
-      }
-      return models
+      return [...models, ...imageInfos]
     }
+
+    const availableImageModels = () =>
+      source.models
+        .filter((model) => model.type === "image" && String(model.providerID) === PROVIDER_ID)
+        .sort(compareImageModels)
+
+    const setPreferredImageModel = async (id: string | undefined) => {
+      preferredImageModel = id
+      try {
+        if (id) await ctx.storage.set(IMAGE_MODEL_STORAGE_KEY, id)
+        else await ctx.storage.remove(IMAGE_MODEL_STORAGE_KEY)
+      } catch (error) {
+        console.error(`[${PLUGIN_ID}] failed to save image model preference:`, error)
+      }
+      if (!disposed) await ctx.provider.reload()
+    }
+
+    const handleImageFormReply = async (data: {
+      id: string
+      sessionID: string
+      answer: Record<string, unknown>
+    }) => {
+      try {
+        const form = await ctx.session.form.get({ sessionID: data.sessionID, formID: data.id })
+        if (form.metadata?.plugin !== PLUGIN_ID || form.metadata?.kind !== "image-model") return
+        const choice = data.answer.model
+        if (typeof choice !== "string") return
+        if (choice === "auto") {
+          await setPreferredImageModel(undefined)
+          return
+        }
+        const match = availableImageModels().find((model) => String(model.id) === choice)
+        if (match) await setPreferredImageModel(String(match.id))
+      } catch (error) {
+        console.error(`[${PLUGIN_ID}] failed to handle image model selection:`, error)
+      }
+    }
+
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "image",
+        description: "Switch the Sub2API image generation model: /image [model|auto]",
+        execute: async ({ sessionID, prompt }) => {
+          const text = prompt.text.trim()
+          const images = availableImageModels()
+          const keyword = text.toLowerCase()
+          if (text && keyword !== "list") {
+            if (keyword === "auto") {
+              await setPreferredImageModel(undefined)
+              return
+            }
+            const requested = keyword.startsWith(`${PROVIDER_ID}/`) ? text.slice(PROVIDER_ID.length + 1) : text
+            const match = images.find((model) => String(model.id).toLowerCase() === requested.toLowerCase())
+            if (!match) {
+              const choices = images.map((model) => String(model.id)).join(", ")
+              throw new Error(`Unknown Sub2API image model "${text}". Available: auto${choices ? `, ${choices}` : ""}`)
+            }
+            await setPreferredImageModel(String(match.id))
+            return
+          }
+          if (images.length === 0) throw new Error("No Sub2API image models are available")
+          const current =
+            preferredImageModel && images.some((model) => String(model.id) === preferredImageModel)
+              ? preferredImageModel
+              : "auto"
+          await ctx.session.form.create({
+            sessionID,
+            title: "Select Sub2API image model",
+            metadata: { plugin: PLUGIN_ID, kind: "image-model" },
+            fields: [
+              {
+                key: "model",
+                title: "Image model",
+                type: "string",
+                required: true,
+                default: current,
+                options: [
+                  {
+                    value: "auto",
+                    label: "Auto (newest)",
+                    description: "Automatically use the newest image model",
+                  },
+                  ...images.map((model) => {
+                    const id = String(model.id)
+                    const name = model.name.trim()
+                    const label = name && name !== id ? `${name} (${id})` : id
+                    const date = model.time.released > 0 ? new Date(model.time.released) : undefined
+                    const released = date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(0, 10) : undefined
+                    return { value: id, label, ...(released ? { description: `Released ${released}` } : {}) }
+                  }),
+                ],
+              },
+            ],
+          })
+        },
+      })
+    })
 
     const activeCredential = async () => {
       const connection = await ctx.integration.connection.active(integrationID)
@@ -815,7 +878,6 @@ export default Plugin.define({
       }
     }
 
-    let disposed = false
     let inFlight = false
     let rerun = false
     let warnedMissingBaseURL = false
@@ -896,10 +958,14 @@ export default Plugin.define({
     const controller = new AbortController()
     void (async () => {
       try {
-        for await (const _event of ctx.event.subscribe({
-          types: ["credential.updated", "credential.switched", "integration.updated"],
+        for await (const event of ctx.event.subscribe({
+          types: ["credential.updated", "credential.switched", "integration.updated", "form.replied"],
           signal: controller.signal,
         })) {
+          if (event.type === "form.replied") {
+            void handleImageFormReply(event.data)
+            continue
+          }
           void refresh()
         }
       } catch (error) {

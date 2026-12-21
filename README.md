@@ -29,6 +29,14 @@ For a global install, run `opencode plugin add opencode-sub2api@latest` to skip 
 
 Reasoning effort and speed tiers come from `supported_reasoning_levels` and `service_tiers` returned by the gateway's `GET /v1/models?format=codex`.
 
+## Image model selection
+
+The newest available image generation model is selected automatically. The `/image` command is registered as a server command, so it works from TUI, Desktop, and the server API/CLI:
+
+- `/image` opens the image model picker.
+- `/image <model-id>` switches directly to a Sub2API image model.
+- `/image auto` restores automatic newest-model selection.
+
 ## Optional configuration
 
 - **Environment variables**: set `SUB2API_BASE_URL` and `SUB2API_API_KEY` for the OpenCode server process to skip `/connect`.

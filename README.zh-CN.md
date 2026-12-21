@@ -35,7 +35,6 @@ npm install opencode-sub2api
 
 - `/image`：打开生图模型选择器。
 - `/image <model-id>`：直接切换到指定的 Sub2API 生图模型。
-- `/image auto`：恢复自动选择最新模型。
 
 ## 可选配置
 

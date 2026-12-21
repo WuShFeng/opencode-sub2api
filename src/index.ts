@@ -764,11 +764,10 @@ export default Plugin.define({
         .filter((model) => model.type === "image" && String(model.providerID) === PROVIDER_ID)
         .sort(compareImageModels)
 
-    const setPreferredImageModel = async (id: string | undefined) => {
+    const setPreferredImageModel = async (id: string) => {
       preferredImageModel = id
       try {
-        if (id) await ctx.storage.set(IMAGE_MODEL_STORAGE_KEY, id)
-        else await ctx.storage.remove(IMAGE_MODEL_STORAGE_KEY)
+        await ctx.storage.set(IMAGE_MODEL_STORAGE_KEY, id)
       } catch (error) {
         console.error(`[${PLUGIN_ID}] failed to save image model preference:`, error)
       }
@@ -795,21 +794,18 @@ export default Plugin.define({
     await ctx.command.transform((editor) => {
       editor.add({
         name: "image",
-        description: "Switch the Sub2API image generation model: /image [model|auto]",
+        description: "Switch the Sub2API image generation model: /image [model]",
         execute: async ({ sessionID, prompt }) => {
           const text = prompt.text.trim()
           const images = availableImageModels()
-          const keyword = text.toLowerCase()
-          if (text && keyword !== "list") {
-            if (keyword === "auto") {
-              await setPreferredImageModel(undefined)
-              return
-            }
-            const requested = keyword.startsWith(`${PROVIDER_ID}/`) ? text.slice(PROVIDER_ID.length + 1) : text
+          if (text && text.toLowerCase() !== "list") {
+            const requested = text.toLowerCase().startsWith(`${PROVIDER_ID}/`)
+              ? text.slice(PROVIDER_ID.length + 1)
+              : text
             const match = images.find((model) => String(model.id).toLowerCase() === requested.toLowerCase())
             if (!match) {
               const choices = images.map((model) => String(model.id)).join(", ")
-              throw new Error(`Unknown Sub2API image model "${text}". Available: auto${choices ? `, ${choices}` : ""}`)
+              throw new Error(`Unknown Sub2API image model "${text}". Available: ${choices || "(none)"}`)
             }
             await setPreferredImageModel(String(match.id))
             return

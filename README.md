@@ -35,7 +35,6 @@ The newest available image generation model is selected automatically. The `/ima
 
 - `/image` opens the image model picker.
 - `/image <model-id>` switches directly to a Sub2API image model.
-- `/image auto` restores automatic newest-model selection.
 
 ## Optional configuration
 

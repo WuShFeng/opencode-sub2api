@@ -33,6 +33,11 @@ type RemoteModel = {
   display_name?: unknown
   name?: unknown
   owned_by?: unknown
+  created?: unknown
+  created_at?: unknown
+  release_date?: unknown
+  context_window?: unknown
+  max_context_window?: unknown
 }
 
 type RemoteManifestModel = {
@@ -46,6 +51,15 @@ type RemoteManifestModel = {
   max_context_window?: unknown
   input_modalities?: unknown
   owned_by?: unknown
+  created?: unknown
+  created_at?: unknown
+  release_date?: unknown
+}
+
+type ImageModelCandidate = {
+  id: string
+  label: string
+  released: number
 }
 
 type ServiceTier = {
@@ -251,6 +265,53 @@ function priceNumber(value: unknown): number | undefined {
   return value
 }
 
+function parseTimestamp(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value <= 0) return undefined
+    const ms = value < 1_000_000_000_000 ? value * 1000 : value
+    return Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : undefined
+  }
+  if (typeof value !== "string") return undefined
+  const raw = value.trim()
+  if (!raw) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(raw)) return parseTimestamp(Number(raw))
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined
+}
+
+function versionInfo(id: string) {
+  const cleaned = id
+    .toLowerCase()
+    .replace(/(?:19|20)\d{2}[-_.]?\d{2}[-_.]?\d{2}/g, "")
+  const tokens = cleaned.split(/[-_/@:]+/).filter(Boolean)
+  for (let index = 0; index < tokens.length; index++) {
+    const match = /^v?(\d+(?:\.\d+)*)$/.exec(tokens[index])
+    if (!match) continue
+    const version = match[1].split(".").map(Number)
+    if (version.length === 1 && version[0] >= 1900 && version[0] <= 2100) continue
+    return { family: tokens.slice(0, index).join("-"), version }
+  }
+  return { family: cleaned, version: [] as number[] }
+}
+
+function compareImageModels(left: ImageModelCandidate, right: ImageModelCandidate) {
+  if (left.released !== right.released) return right.released - left.released
+  const leftVersion = versionInfo(left.id)
+  const rightVersion = versionInfo(right.id)
+  if (leftVersion.family === rightVersion.family) {
+    if (leftVersion.version.length === 0 && rightVersion.version.length > 0) return 1
+    if (rightVersion.version.length === 0 && leftVersion.version.length > 0) return -1
+    const length = Math.max(leftVersion.version.length, rightVersion.version.length)
+    for (let index = 0; index < length; index++) {
+      const diff = (leftVersion.version[index] ?? 0) - (rightVersion.version[index] ?? 0)
+      if (diff !== 0) return -diff
+    }
+  }
+  if (left.id < right.id) return -1
+  if (left.id > right.id) return 1
+  return 0
+}
+
 function cacheWritePrice(value: unknown): number | undefined {
   const direct = priceNumber(value)
   if (direct !== undefined) return direct
@@ -274,7 +335,7 @@ function modelDevProviderIDs(id: string, ownedBy?: unknown) {
     if (normalized) result.push(normalized)
   }
   const name = id.toLowerCase()
-  if (/^(?:gpt-|chatgpt-|codex|o\d)/.test(name)) result.push("openai")
+  if (/^(?:gpt-|chatgpt-|codex|o\d|dall-e-)/.test(name)) result.push("openai")
   else if (name.includes("claude") || name.includes("anthropic")) result.push("anthropic")
   else if (name.includes("gemini") || name.includes("gemma")) result.push("google")
   return uniqueStrings(result)
@@ -555,9 +616,31 @@ export default Plugin.define({
         }
         return []
       }
+      const modelDevReleaseTime = (id: string, ownedBy?: unknown): number | undefined => {
+        for (const providerID of modelDevProviderIDs(id, ownedBy)) {
+          const provider = pricingCatalogs.get(providerID)
+          const model = provider ? recordValue(provider.models[id]) : undefined
+          const released = parseTimestamp(model?.release_date)
+          if (released !== undefined) return released
+        }
+        return undefined
+      }
+      const imageReleaseTime = (id: string, item?: RemoteModel, info?: RemoteManifestModel): number => {
+        const ownedBy = item?.owned_by ?? info?.owned_by
+        return (
+          modelDevReleaseTime(id, ownedBy) ??
+          parseTimestamp(item?.release_date) ??
+          parseTimestamp(info?.release_date) ??
+          parseTimestamp(item?.created) ??
+          parseTimestamp(info?.created) ??
+          parseTimestamp(item?.created_at) ??
+          parseTimestamp(info?.created_at) ??
+          0
+        )
+      }
 
       const seen = new Set<string>()
-      const buildImage = (id: string, label: string): Model.Info => {
+      const buildImage = (id: string, label: string, released: number): Model.Info => {
         const base = Model.Info.default(providerID, Model.ID.make(id))
         return {
           ...base,
@@ -565,6 +648,7 @@ export default Plugin.define({
           package: IMAGE_PACKAGE,
           name: label,
           variants: [],
+          time: { ...base.time, released },
           limit: { ...base.limit, context: 0, output: 0 },
           capabilities: {
             ...base.capabilities,
@@ -575,7 +659,11 @@ export default Plugin.define({
           },
         }
       }
-      const build = (id: string, label: string, item?: { owned_by?: unknown }): Model.Info => {
+      const build = (
+        id: string,
+        label: string,
+        item?: { owned_by?: unknown; context_window?: unknown; max_context_window?: unknown },
+      ): Model.Info => {
         const info = manifest.get(id)
         const protocol = detectProtocol(id, item?.owned_by, info !== undefined)
         const effortSource = effortOverride ?? manifestEfforts(info) ?? DEFAULT_EFFORTS
@@ -583,7 +671,11 @@ export default Plugin.define({
         const inputs = Array.isArray(info?.input_modalities)
           ? uniqueStrings(info.input_modalities as readonly unknown[])
           : []
-        const context = positiveInt(info?.context_window)
+        const context =
+          positiveInt(info?.context_window) ??
+          positiveInt(item?.context_window) ??
+          positiveInt(info?.max_context_window) ??
+          positiveInt(item?.max_context_window)
         const protocolSettings =
           protocol === "anthropic"
             ? { package: ANTHROPIC_PACKAGE }
@@ -616,10 +708,26 @@ export default Plugin.define({
             : DEFAULT_IMAGE_MODELS
       const imageModels = new Set(imageModelIDs)
 
+      const listedByID = new Map<string, RemoteModel>()
       const listedIDs = new Set<string>()
       for (const item of listed) {
-        if (item && typeof item.id === "string" && item.id.trim()) listedIDs.add(item.id.trim())
+        if (!item || typeof item.id !== "string" || !item.id.trim()) continue
+        const id = item.id.trim()
+        listedIDs.add(id)
+        if (!listedByID.has(id)) listedByID.set(id, item)
       }
+      const imageCandidates = imageModelIDs
+        .map((id): ImageModelCandidate => {
+          const listedItem = listedByID.get(id)
+          const manifestItem = manifest.get(id)
+          const label = listedItem
+            ? modelLabel(listedItem, id)
+            : manifestItem
+              ? modelLabel(manifestItem, id)
+              : id
+          return { id, label, released: imageReleaseTime(id, listedItem, manifestItem) }
+        })
+        .sort(compareImageModels)
       const speedModels = (base: Model.Info, item?: { owned_by?: unknown }): Model.Info[] => {
         const sourceID = String(base.modelID)
         const info = manifest.get(sourceID)
@@ -654,21 +762,23 @@ export default Plugin.define({
       }
 
       const models: Model.Info[] = []
+      let listedProduced = false
       for (const item of listed) {
         if (!item || typeof item.id !== "string") continue
         const id = item.id.trim()
         if (!id || seen.has(id)) continue
         if (imageModels.has(id)) {
           seen.add(id)
-          models.push(buildImage(id, modelLabel(item, id)))
+          listedProduced = true
           continue
         }
         if (isRemoteImageModel(item)) continue
         seen.add(id)
+        listedProduced = true
         const model = build(id, modelLabel(item, id), item)
         models.push(model, ...speedModels(model, item))
       }
-      if (models.length === 0) {
+      if (!listedProduced) {
         for (const [id, item] of manifest) {
           if (seen.has(id) || imageModels.has(id)) continue
           seen.add(id)
@@ -676,11 +786,9 @@ export default Plugin.define({
           models.push(model, ...speedModels(model, item))
         }
       }
-      for (const id of imageModelIDs) {
-        if (seen.has(id)) continue
-        seen.add(id)
-        const info = manifest.get(id)
-        models.push(buildImage(id, info ? modelLabel(info, id) : id))
+      for (const candidate of imageCandidates) {
+        if (!seen.has(candidate.id)) seen.add(candidate.id)
+        models.push(buildImage(candidate.id, candidate.label, candidate.released))
       }
       return models
     }

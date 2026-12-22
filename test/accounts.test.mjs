@@ -15,14 +15,19 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
   const requests = []
   const aliases = []
   const storage = new Map()
-  let active, transform, command, form, send
+  let active, transform, command, form, send, reloads = 0
   const events = new ReadableStream({ start(controller) { send = (event) => controller.enqueue(event) } })
   t.mock.timers.enable({ apis: ["setInterval"] })
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url === "https://registry.npmjs.org/@openai%2Fcodex/latest") return registry()
     if (url.startsWith("https://models.dev/")) {
       const text = { input: { price: 2 }, output: { price: 3 } }
-      return Response.json({ models: { "gpt-test": { cost: { text } } } })
+      return Response.json({
+        models: {
+          "gpt-test": { release_date: "2026-01-01", cost: { text } },
+          "gpt-image-2": { release_date: "2026-02-01" },
+        },
+      })
     }
     const { promise, resolve } = Promise.withResolvers()
     // Intentionally allow responses after abort to exercise stale-result protection.
@@ -45,7 +50,7 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
     },
     rpc: { register: () => ({ events: { emit: (_, alias) => aliases.push(alias) } }) },
     storage: { get: (key) => storage.get(key), set: (key, value) => storage.set(key, value), remove: (key) => storage.delete(key) },
-    provider: { transform: (fn) => { transform = fn }, reload() {} },
+    provider: { transform: (fn) => { transform = fn }, reload() { reloads++ } },
     command: { transform: (fn) => fn({ add: (value) => { command = value } }) },
     session: { form: { create: (value) => { form = value }, get: async () => form } },
     event: { subscribe: () => events },
@@ -54,6 +59,7 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
   const notify = (id, type = "credential.updated") => send({ type, data: { integrationID: "sub2api", credentialID: id } })
   return {
     accounts, aliases, notify, requests, storage,
+    reloads: () => reloads,
     manifests: () => requests.filter((r) => r.path.startsWith("/models?")),
     billing: () => requests.filter((r) => r.path === "/sub2api/billing"),
     async switchTo(id) {
@@ -125,6 +131,61 @@ test("slow metadata augments the list independently, including across refresh ti
   await setImmediate()
   assert.equal(f.model("gpt-test-fast"), undefined)
   assert.equal(f.requests.length, 7)
+})
+
+test("unchanged periodic refresh keeps models and speed variants without reloading", async (t) => {
+  const f = await fixture(t)
+  await f.switchTo("a")
+  f.requests[0].reply(list)
+  f.manifests()[0].reply(manifest)
+  f.billing()[0].reply({ effective_rate_multiplier: 1.5 })
+  for (let i = 0; i < 4; i++) await setImmediate()
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  const reloads = f.reloads()
+  const before = f.requests.length
+
+  t.mock.timers.tick(5000)
+  await setImmediate()
+  const round = f.requests.slice(before)
+  assert.deepEqual(round.map((r) => r.path).sort(), [
+    "/models",
+    "/models?format=codex&client_version=0.180.1",
+    "/sub2api/billing",
+  ])
+  round.find((r) => r.path === "/models").reply(list)
+  await setImmediate()
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  assert.equal(f.reloads(), reloads)
+  round.find((r) => r.path.startsWith("/models?")).reply(manifest)
+  await setImmediate()
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  assert.equal(f.reloads(), reloads)
+  round.find((r) => r.path === "/sub2api/billing").reply({ effective_rate_multiplier: 1.5 })
+  for (let i = 0; i < 4; i++) await setImmediate()
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  assert.equal(f.reloads(), reloads)
+})
+
+test("failed background refresh keeps the last good model catalog", async (t) => {
+  const f = await fixture(t)
+  t.mock.method(console, "error", () => {})
+  await f.switchTo("a")
+  f.requests[0].reply(list)
+  f.manifests()[0].reply(manifest)
+  f.billing()[0].reply({ effective_rate_multiplier: 1.5 })
+  for (let i = 0; i < 4; i++) await setImmediate()
+  const reloads = f.reloads()
+  const before = f.requests.length
+
+  t.mock.timers.tick(5000)
+  await setImmediate()
+  const round = f.requests.slice(before)
+  round.find((r) => r.path === "/models").reply({ error: "unavailable" }, 503)
+  round.find((r) => r.path.startsWith("/models?")).reply({ error: "unavailable" }, 503)
+  round.find((r) => r.path === "/sub2api/billing").reply({ error: "unavailable" }, 503)
+  for (let i = 0; i < 4; i++) await setImmediate()
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  assert.equal(f.reloads(), reloads)
 })
 
 test("accounts on one gateway isolate aliases, late responses and image selections", async (t) => {

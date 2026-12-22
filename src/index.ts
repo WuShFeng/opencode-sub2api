@@ -7,7 +7,7 @@ const PROVIDER_ID = "sub2api"
 const PROVIDER_NAME = "Sub2API"
 const DEFAULT_REFRESH_MS = 600_000
 const MIN_REFRESH_MS = 5_000
-const LIST_TIMEOUT_MS = 15_000
+const REQUEST_TIMEOUT_MS = 15_000
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh"]
 const ENV_NAMES = ["SUB2API_API_KEY"]
 const BASE_URL_ENV = "SUB2API_BASE_URL"
@@ -635,6 +635,8 @@ export default Plugin.define({
       const controller = new AbortController()
       const { signal } = controller
       const pending = new Set<string>()
+      const requestedCatalogs = new Set<string>()
+      const timeoutSignal = () => AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
       const get = async (path: string, requestSignal = signal) => {
         const res = await fetch(`${baseURL}${path}`, {
           headers: { Authorization: `Bearer ${apiKey}`, Accept: "application/json" },
@@ -650,41 +652,23 @@ export default Plugin.define({
         }
         return (await res.json()) as unknown
       }
-      const newRound = () => ({
+      // Keep the last known inventory across refresh ticks so a partial response
+      // never temporarily removes models, speed variants, prices or metadata.
+      const state = {
         listed: undefined as Map<string, RemoteModel> | undefined,
         manifest: new Map<string, RemoteModel>(),
         rate: undefined as number | undefined,
         catalogs: new Map<string, ModelCatalog>(),
-      })
-      let round = newRound()
-
-      const request = async <T>(key: string, fetchData: () => Promise<T>, apply: (value: T) => void) => {
-        if (pending.has(key) || signal.aborted) return
-        pending.add(key)
-        try {
-          const value = await fetchData()
-          if (signal.aborted) return
-          apply(value)
-          await publish()
-        } catch (error) {
-          if (!signal.aborted) console.error(`[${PLUGIN_ID}] ${key} unavailable:`, error)
-        } finally {
-          pending.delete(key)
-          if (!pending.size) round = newRound()
-        }
       }
-
-      const catalog = (id: string) => {
-        const loaded = round.catalogs.get(id)
-        if (!loaded && !pending.has(`models.dev/${id}`)) {
-          void request(`models.dev/${id}`, () => loadModelDevProvider(id, signal), (models) => round.catalogs.set(id, models))
-        }
-        return loaded
-      }
+      let publishQueue: Promise<void> = Promise.resolve()
+      let publishScheduled = false
 
       const publish = async () => {
-        if (!round.listed || (!round.listed.size && !round.manifest.size)) return
-        const models = buildModels(baseURL, round.listed, round.manifest, round.rate, catalog)
+        if (signal.aborted) return
+        const listed = state.listed ?? new Map<string, RemoteModel>()
+        if (!listed.size && !state.manifest.size) return
+        const models = buildModels(baseURL, listed, state.manifest, state.rate, catalog)
+        if (signal.aborted) return
         const signature = JSON.stringify(models)
         if (signature === lastSignature) return
         chat = models.chat
@@ -693,35 +677,75 @@ export default Plugin.define({
         await ctx.provider.reload()
       }
 
+      const schedulePublish = () => {
+        if (publishScheduled) return publishQueue
+        publishScheduled = true
+        publishQueue = publishQueue
+          .then(async () => {
+            publishScheduled = false
+            await publish()
+          })
+          .catch((error) => {
+            if (!signal.aborted) console.error(`[${PLUGIN_ID}] failed to publish models:`, error)
+          })
+        return publishQueue
+      }
+
+      const request = async <T>(key: string, fetchData: () => Promise<T>, apply: (value: T) => void) => {
+        if (pending.has(key) || signal.aborted) return
+        pending.add(key)
+        try {
+          const value = await fetchData()
+          if (signal.aborted) return
+          apply(value)
+          await schedulePublish()
+        } catch (error) {
+          if (!signal.aborted) console.error(`[${PLUGIN_ID}] ${key} unavailable:`, error)
+        } finally {
+          pending.delete(key)
+        }
+      }
+
+      const catalog = (id: string) => {
+        const key = `models.dev/${id}`
+        const loaded = state.catalogs.get(id)
+        if (!requestedCatalogs.has(id) && !pending.has(key)) {
+          requestedCatalogs.add(id)
+          void request(key, () => loadModelDevProvider(id, signal), (models) => {
+            if (Object.keys(models).length > 0 || !state.catalogs.has(id)) state.catalogs.set(id, models)
+          })
+        }
+        return loaded
+      }
+
       const loadList = async () => {
         try {
-          const timeout = AbortSignal.any([signal, AbortSignal.timeout(LIST_TIMEOUT_MS)])
-          return indexModels(await get("/models", timeout), "data")
+          return indexModels(await get("/models", timeoutSignal()), "data")
         } catch (error) {
           if (!signal.aborted) console.error(`[${PLUGIN_ID}] model list unavailable:`, error)
-          return new Map<string, RemoteModel>()
+          return undefined
         }
       }
 
       const loadManifest = async () => {
         const version = await codexVersion()
         signal.throwIfAborted()
-        return get(`/models?format=codex&client_version=${version}`)
+        const models = indexModels(await get(`/models?format=codex&client_version=${version}`, timeoutSignal()), "models")
+        if (!models.size) throw new Error("empty Codex manifest")
+        return models
       }
 
       const start = () => {
-        if (pending.has("/models")) return
-        if (pending.size) round = newRound()
+        if (pending.has("/models")) return Promise.resolve()
+        requestedCatalogs.clear()
         const list = request("/models", loadList, (models) => {
-          round.listed = models
+          if (models) state.listed = models
         })
-        void request("/models?format=codex", loadManifest, (value) => {
-          const models = indexModels(value, "models")
-          if (!models.size) throw new Error("empty Codex manifest")
-          round.manifest = models
+        void request("/models?format=codex", loadManifest, (models) => {
+          state.manifest = models
         })
-        void request("/sub2api/billing", () => get("/sub2api/billing"), (value) => {
-          round.rate = priceNumber(recordValue(value)?.effective_rate_multiplier)
+        void request("/sub2api/billing", () => get("/sub2api/billing", timeoutSignal()), (value) => {
+          state.rate = priceNumber(recordValue(value)?.effective_rate_multiplier)
         })
         return list
       }

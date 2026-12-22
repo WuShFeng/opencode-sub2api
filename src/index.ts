@@ -505,10 +505,10 @@ export default Plugin.define({
         const base = Model.Info.default(providerID, Model.ID.make(id))
         const inputs = Array.isArray(info?.input_modalities) ? uniqueStrings(info.input_modalities) : []
         const context = firstPositive(
-          info?.context_window,
-          item?.context_window,
           info?.max_context_window,
           item?.max_context_window,
+          info?.context_window,
+          item?.context_window,
         )
         const model: Model.Info = {
           ...base,

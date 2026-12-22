@@ -160,3 +160,37 @@ test("accounts on one gateway isolate aliases, late responses and image selectio
   assert.deepEqual([...f.storage.values()], ["gpt-image-1"])
   assert.equal(f.requests.length, 6)
 })
+
+test("prefers max_context_window over context_window", async (t) => {
+  const f = await fixture(t)
+  await f.switchTo("a")
+  f.requests[0].reply({
+    data: [{ id: "gpt-test", context_window: 500_000, max_context_window: 872_000 }],
+  })
+  await setImmediate()
+  assert.equal(f.model("gpt-test").limit.context, 872_000)
+  f.manifests()[0].reply({
+    models: [
+      {
+        slug: "gpt-test",
+        context_window: 500_000,
+        max_context_window: 872_000,
+        supported_reasoning_levels: ["high"],
+      },
+    ],
+  })
+  await setImmediate()
+  assert.equal(f.model("gpt-test").limit.context, 872_000)
+})
+
+test("falls back to context_window when max_context_window is absent", async (t) => {
+  const f = await fixture(t)
+  await f.switchTo("a")
+  f.requests[0].reply({ data: [{ id: "gpt-test" }] })
+  await setImmediate()
+  f.manifests()[0].reply({
+    models: [{ slug: "gpt-test", context_window: 272_000, supported_reasoning_levels: ["high"] }],
+  })
+  await setImmediate()
+  assert.equal(f.model("gpt-test").limit.context, 272_000)
+})

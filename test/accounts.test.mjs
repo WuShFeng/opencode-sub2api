@@ -4,6 +4,9 @@ import { setImmediate } from "node:timers/promises"
 import { test } from "node:test"
 import plugin from "../dist/index.js"
 
+const settle = async (rounds = 4) => {
+  for (let i = 0; i < rounds; i++) await setImmediate()
+}
 const gateway = "https://example.test/v1"
 const list = { data: [{ id: "gpt-test" }, { id: "gpt-image-1" }, { id: "gpt-image-2" }] }
 const manifest = {
@@ -139,7 +142,7 @@ test("unchanged periodic refresh keeps models and speed variants without reloadi
   f.requests[0].reply(list)
   f.manifests()[0].reply(manifest)
   f.billing()[0].reply({ effective_rate_multiplier: 1.5 })
-  for (let i = 0; i < 4; i++) await setImmediate()
+  await settle()
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
   const reloads = f.reloads()
   const before = f.requests.length
@@ -161,7 +164,7 @@ test("unchanged periodic refresh keeps models and speed variants without reloadi
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
   assert.equal(f.reloads(), reloads)
   round.find((r) => r.path === "/sub2api/billing").reply({ effective_rate_multiplier: 1.5 })
-  for (let i = 0; i < 4; i++) await setImmediate()
+  await settle()
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
   assert.equal(f.reloads(), reloads)
 })
@@ -173,7 +176,7 @@ test("failed background refresh keeps the last good model catalog", async (t) =>
   f.requests[0].reply(list)
   f.manifests()[0].reply(manifest)
   f.billing()[0].reply({ effective_rate_multiplier: 1.5 })
-  for (let i = 0; i < 4; i++) await setImmediate()
+  await settle()
   const reloads = f.reloads()
   const before = f.requests.length
 
@@ -183,7 +186,7 @@ test("failed background refresh keeps the last good model catalog", async (t) =>
   round.find((r) => r.path === "/models").reply({ error: "unavailable" }, 503)
   round.find((r) => r.path.startsWith("/models?")).reply({ error: "unavailable" }, 503)
   round.find((r) => r.path === "/sub2api/billing").reply({ error: "unavailable" }, 503)
-  for (let i = 0; i < 4; i++) await setImmediate()
+  await settle()
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
   assert.equal(f.reloads(), reloads)
 })

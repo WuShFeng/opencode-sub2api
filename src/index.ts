@@ -271,19 +271,21 @@ async function loadModelDevProvider(providerID: string, signal: AbortSignal): Pr
   const now = Date.now()
   const cached = modelDevProviders.get(providerID)
   if (cached && now - cached.timestamp < MODELS_DEV_CACHE_MS) return cached.models
-  let models: ModelCatalog
   try {
     const response = await fetch(`${MODELS_DEV_PROVIDERS_URL}/${encodeURIComponent(providerID)}.json`, {
       headers: { Accept: "application/json", "User-Agent": "opencode-sub2api" },
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     })
-    const body = response.ok ? recordValue(await response.json()) : undefined
-    models = recordValue(body?.models) ?? {}
+    if (!response.ok) {
+      await response.body?.cancel()
+      return cached?.models ?? {}
+    }
+    const models = recordValue(recordValue(await response.json())?.models) ?? {}
+    if (!signal.aborted) modelDevProviders.set(providerID, { timestamp: now, models })
+    return models
   } catch {
-    models = {}
+    return cached?.models ?? {}
   }
-  if (!signal.aborted) modelDevProviders.set(providerID, { timestamp: now, models })
-  return models
 }
 
 function serviceTierFactor(cost: unknown, serviceTier: string | undefined) {
@@ -476,7 +478,6 @@ export default Plugin.define({
       const models: Model.Info[] = []
       const reserved = new Set([...listed.keys(), ...manifest.keys(), ...imageIDs])
       const previous = new Map(chat.map((model) => [String(model.id), model]))
-      const speeds = manifest.size ? undefined : Map.groupBy(chat, (model) => model.experimental?.speed?.base)
       for (const id of chatModels) {
         const entries = metadata(id)
         const costs = (modelID: string, tier?: string) => {
@@ -487,16 +488,6 @@ export default Plugin.define({
             if (prices.length) return prices
           }
           return current ?? []
-        }
-        // Preserve published variants and speeds until the new manifest arrives.
-        const existing = previous.get(id)
-        if (speeds && existing && !existing.experimental?.speed) {
-          models.push({ ...existing, cost: costs(id) })
-          for (const tier of speeds.get(existing.modelID) ?? []) {
-            if (reserved.has(tier.id)) continue
-            models.push({ ...tier, cost: costs(tier.id, trimmed(tier.settings?.serviceTier)) })
-          }
-          continue
         }
         const item = listed.get(id)
         const info = manifest.get(id)

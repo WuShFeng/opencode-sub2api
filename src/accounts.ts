@@ -1,9 +1,56 @@
 import { Rpc, type Plugin } from "@opencode/plugin"
 
 // Only clients can apply the key form's alias to the native account label.
-const accounts = Rpc.define({
+export const sub2apiRpc = Rpc.define({
   id: "sub2api",
-  methods: {},
+  methods: {
+    images: {
+      input: { type: "object", additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          current: { type: "string" },
+          models: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: { id: { type: "string" }, name: { type: "string" } },
+              required: ["id", "name"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["current", "models"],
+        additionalProperties: false,
+      },
+      errors: {
+        unavailable: { type: "object", additionalProperties: false },
+      },
+    },
+    selectImage: {
+      input: {
+        type: "object",
+        properties: { model: { type: "string" } },
+        required: ["model"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { model: { type: "string" } },
+        required: ["model"],
+        additionalProperties: false,
+      },
+      errors: {
+        unavailable: { type: "object", additionalProperties: false },
+        unknown: {
+          type: "object",
+          properties: { model: { type: "string" } },
+          required: ["model"],
+          additionalProperties: false,
+        },
+      },
+    },
+  },
   events: {
     alias: {
       schema: {
@@ -18,8 +65,13 @@ const accounts = Rpc.define({
 
 export const imagePreferenceKey = (id: string) => `imageModel/${id}`
 
-export async function accountUpdates(ctx: Plugin.Context, integrationID: string) {
-  const rpc = await ctx.rpc.register(accounts, {})
+type Alias = { credentialID: string; previous: string; label: string }
+
+export async function accountUpdates(
+  ctx: Plugin.Context,
+  integrationID: string,
+  emitAlias: (alias: Alias) => Promise<void>,
+) {
   const credentials = async () => {
     const { data } = await ctx.integration.get({ integrationID })
     return data.connections.filter((item) => item.type === "credential")
@@ -39,6 +91,6 @@ export async function accountUpdates(ctx: Plugin.Context, integrationID: string)
     const value = await ctx.integration.connection.resolve(account)
     const alias = value?.type === "key" ? value.metadata?.accountAlias : undefined
     const label = typeof alias === "string" ? alias.trim() : ""
-    if (label && label !== account.label) await rpc.events.emit("alias", { credentialID, previous: account.label, label })
+    if (label && label !== account.label) await emitAlias({ credentialID, previous: account.label, label })
   }
 }

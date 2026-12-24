@@ -14,7 +14,7 @@ opencode plugin add opencode-sub2api@latest
 
 ## 连接
 
-**Desktop 2.6+**：连接前在 **设置 → 扩展 → 插件** 启用 **Sub2API**，以使用账号别名和生图模型搜索。
+**Desktop 2.6+**：连接前在 **设置 → 扩展 → 插件** 启用 **Sub2API**，以使用 `/image`、账号别名和可搜索的生图模型选择器。
 
 运行 `/connect`，选择 **Sub2API → Sub2API API Key**，填写网关地址（如 `https://api.example.com/v1`）和 API Key。可为账号设置别名，重复此步骤即可添加多个账号。
 
@@ -23,4 +23,4 @@ opencode plugin add opencode-sub2api@latest
 ## 选择模型
 
 - `/models`：选择 `sub2api/` 下的聊天模型。插件会在后台加载网关支持的 `max`、Fast 等档位。
-- `/image`：选择生图模型，默认使用最新可用模型，按账号记住选择。
+- `/image`：像 `/model` 一样直接打开生图模型选择器。默认使用最新可用模型，按账号记住选择。

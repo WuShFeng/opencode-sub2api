@@ -563,6 +563,53 @@ export default Plugin.define({
       if (!disposed) await ctx.provider.reload()
     }
 
+    const handleImageFormReply = async (data: {
+      id: string
+      sessionID: string
+      answer: Record<string, unknown>
+    }) => {
+      try {
+        const choice = data.answer.model
+        if (typeof choice !== "string" || !images.some((model) => model.id === choice)) return
+        const form = await ctx.session.form.get({ sessionID: data.sessionID, formID: data.id })
+        if (disposed || !connection || form.metadata?.plugin !== PLUGIN_ID || form.metadata.kind !== "image-model") return
+        const key = preferenceKey(connection)
+        if (form.metadata.account === key) await setPreferredImageModel(key, choice)
+      } catch (error) {
+        console.error(`[${PLUGIN_ID}] failed to handle image model selection:`, error)
+      }
+    }
+
+    // Native clients (such as mobile) only list server commands. Desktop and TUI
+    // plugins open the picker directly; this form command is the fallback for them.
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "image",
+        description: "Select a Sub2API image model",
+        execute: async ({ sessionID, prompt }) => {
+          if (prompt.text.trim()) throw new Error("Use /image without arguments to choose a model")
+          if (!connection || !images.length) throw new Error("No Sub2API image models are available")
+          const current = images.find((model) => model.id === preferredImageModel) ?? images[0]
+          await ctx.session.form.create({
+            sessionID,
+            title: "Select Sub2API image model",
+            metadata: { plugin: PLUGIN_ID, kind: "image-model", account: preferenceKey(connection) },
+            fields: [
+              {
+                key: "model",
+                title: "Image model",
+                description: `Current: ${current.name}`,
+                type: "string",
+                required: true,
+                default: current.id,
+                options: images.map(({ id, name }) => ({ value: id, label: name })),
+              },
+            ],
+          })
+        },
+      })
+    })
+
     const rpc = await ctx.rpc.register(sub2apiRpc, {
       images: async (_input, call) => {
         if (!connection || !images.length) {
@@ -785,9 +832,13 @@ export default Plugin.define({
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ["credential.updated", "credential.switched", "integration.updated"],
+          types: ["credential.updated", "credential.switched", "integration.updated", "form.replied"],
           signal: controller.signal,
         })) {
+          if (event.type === "form.replied") {
+            void handleImageFormReply(event.data)
+            continue
+          }
           if (event.type !== "integration.updated" && event.data.integrationID !== integrationID) continue
           if (event.type === "credential.updated") {
             void updateAccount(event.data.credentialID).catch((error) => {

@@ -20,7 +20,9 @@ export default Plugin.define({
         {
           id: "sub2api.image",
           title,
-          description: "Select a Sub2API image model",
+          // The server command is listed too; an exact description match ranks
+          // this local command first so Enter opens the picker in one press.
+          description: "Image",
           slash: { name: "image" },
           async run() {
             const location = context.location ?? data.location.default()

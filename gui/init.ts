@@ -29,32 +29,46 @@ export default plugin.defineWindow((ctx) => {
     if (!result.ok) Toast.Error("Sub2API account alias", result.error)
   })
 
+  async function openPicker() {
+    const directory = Composer.Directory()
+    const target = directory ? { directory } : undefined
+    const result = await Server.RpcAsync<{ output: ImageModels }>("sub2api", "images", {}, target)
+    if (!result.ok) return Toast.Error(title, result.error ?? "Failed to load Sub2API image models")
+    const data = result.json?.output
+    if (!data?.models.length) return Toast.Error(title, "No Sub2API image models are available")
+    const model = await Dialog.SelectAsync({
+      title,
+      value: data.current,
+      placeholder: "Search image models",
+      options: data.models.map(({ id, name }) => ({
+        value: id,
+        label: id === data.current ? `✓ ${name}` : name,
+      })),
+    })
+    if (!model || model === data.current) return
+    const saved = await Server.RpcAsync("sub2api", "selectImage", { account: data.account, model }, target)
+    if (!saved.ok) Toast.Error(title, saved.error ?? "Failed to save Sub2API image model")
+  }
+
   ctx.AddCommand({
     id: "image",
     title,
     description: "Select a Sub2API image model",
     section: "model",
     requiresSession: true,
-    slash: { name: "image" },
-    async run() {
-      const directory = Composer.Directory()
-      const target = directory ? { directory } : undefined
-      const result = await Server.RpcAsync<{ output: ImageModels }>("sub2api", "images", {}, target)
-      if (!result.ok) return Toast.Error(title, result.error ?? "Failed to load Sub2API image models")
-      const data = result.json?.output
-      if (!data?.models.length) return Toast.Error(title, "No Sub2API image models are available")
-      const model = await Dialog.SelectAsync({
-        title,
-        value: data.current,
-        placeholder: "Search image models",
-        options: data.models.map(({ id, name }) => ({
-          value: id,
-          label: id === data.current ? `✓ ${name}` : name,
-        })),
-      })
-      if (!model || model === data.current) return
-      const saved = await Server.RpcAsync("sub2api", "selectImage", { account: data.account, model }, target)
-      if (!saved.ok) Toast.Error(title, saved.error ?? "Failed to save Sub2API image model")
-    },
+    run: openPicker,
+  })
+
+  // The server exposes /image for clients without this plugin (mobile/web).
+  // Desktop's slash picker completes a server command to `/image `; open the
+  // picker immediately instead of requiring a second Enter to send it.
+  let opening = false
+  Composer.TextChanged.Connect((text) => {
+    if (opening || text !== "/image ") return
+    opening = true
+    Composer.SetText("")
+    void openPicker().finally(() => {
+      opening = false
+    })
   })
 })

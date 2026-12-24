@@ -19,7 +19,7 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
   const aliases = []
   const storage = new Map()
   const handlers = {}
-  let active, transform, send, reloads = 0
+  let active, transform, command, form, send, reloads = 0
   const events = new ReadableStream({ start(controller) { send = (event) => controller.enqueue(event) } })
   t.mock.timers.enable({ apis: ["setInterval"] })
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -60,6 +60,8 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
     },
     storage: { get: (key) => storage.get(key), set: (key, value) => storage.set(key, value), remove: (key) => storage.delete(key) },
     provider: { transform: (fn) => { transform = fn }, reload() { reloads++ } },
+    command: { transform: (fn) => fn({ add: (value) => { command = value } }) },
+    session: { form: { create: (value) => { form = value }, get: async () => form } },
     event: { subscribe: () => events },
   })
   t.after(cleanup)
@@ -94,6 +96,14 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
         error: (type, message, data) => ({ type, message, data }),
       }
       return handlers.selectImage({ account, model }, call)
+    },
+    async imageCommand(text = "") {
+      await command.execute({ sessionID: "s", prompt: { text } })
+      return form
+    },
+    async replyImageForm(model) {
+      send({ type: "form.replied", data: { sessionID: "s", id: "form", answer: { model } } })
+      await setImmediate()
     },
   }
 }
@@ -243,6 +253,22 @@ test("accounts on one gateway isolate aliases, late responses and image selectio
   await setImmediate()
   assert.deepEqual([...f.storage.entries()], [["imageModel/b", "gpt-image-1"]])
   assert.equal(f.requests.length, 6)
+})
+
+test("server /image command remains available to native clients and stores form replies", async (t) => {
+  const f = await fixture(t)
+  await f.switchTo("a")
+  f.requests[0].reply(list)
+  await setImmediate()
+  const form = await f.imageCommand()
+  assert.equal(form.title, "Select Sub2API image model")
+  assert.deepEqual(form.metadata, { plugin: "sub2api.provider", kind: "image-model", account: "imageModel/a" })
+  assert.deepEqual(form.fields[0].options.map((option) => option.value), ["gpt-image-2", "gpt-image-1"])
+  assert.equal(form.fields[0].default, "gpt-image-2")
+  await f.replyImageForm("gpt-image-1")
+  assert.equal(f.storage.get("imageModel/a"), "gpt-image-1")
+  assert.equal((await f.imageModels()).current, "gpt-image-1")
+  await assert.rejects(() => f.imageCommand("gpt-image-1"), /Use \/image without arguments/)
 })
 
 for (const { name, fields, expected } of [

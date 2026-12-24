@@ -14,6 +14,7 @@ export default Plugin.define({
       })
 
     keymap.layer(() => ({
+      mode: "global",
       commands: [
         {
           id: "sub2api.image",

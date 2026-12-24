@@ -1,6 +1,7 @@
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
-import { accountUpdates, imagePreferenceKey, sub2apiRpc } from "./accounts.js"
+import { accountUpdates, imagePreferenceKey } from "./accounts.js"
 import { codexVersion } from "./codex.js"
+import { sub2apiRpc } from "./rpc.js"
 
 const PLUGIN_ID = "sub2api.provider"
 const PROVIDER_ID = "sub2api"
@@ -569,6 +570,7 @@ export default Plugin.define({
         }
         const current = images.find((model) => model.id === preferredImageModel) ?? images[0]
         return {
+          account: preferenceKey(connection),
           current: current.id,
           models: images.map((model) => ({ id: model.id, name: model.name })),
         }
@@ -577,7 +579,11 @@ export default Plugin.define({
         if (!connection || !images.length) {
           return call.error("unavailable", "No Sub2API image models are available", {})
         }
-        const model = trimmed((input as { model?: unknown }).model)
+        const value = input as { account?: unknown; model?: unknown }
+        if (trimmed(value.account) !== preferenceKey(connection)) {
+          return call.error("stale", "Image model picker is outdated; open it again", {})
+        }
+        const model = trimmed(value.model)
         if (!model || !images.some((item) => item.id === model)) {
           return call.error("unknown", `Unknown Sub2API image model "${model}"`, { model })
         }

@@ -1,9 +1,10 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { sub2apiRpc } from "./dist/accounts.js"
+import { sub2apiRpc } from "./dist/rpc.js"
 
 export default Plugin.define({
   id: "sub2api.provider",
-  setup({ data, client, ui, keymap }) {
+  setup(context) {
+    const { data, client, ui, keymap } = context
     const rpc = client.rpc(sub2apiRpc)
     const title = "Select Sub2API image model"
     const fail = (error) =>
@@ -22,9 +23,10 @@ export default Plugin.define({
           description: "Select a Sub2API image model",
           slash: { name: "image" },
           async run() {
+            const location = context.location ?? data.location.default()
             let info
             try {
-              info = await rpc.images({})
+              info = await rpc.images({}, { location })
             } catch (error) {
               fail(error)
               return
@@ -52,7 +54,7 @@ export default Plugin.define({
             })
             if (!model || model === info.current) return
             try {
-              await rpc.selectImage({ model })
+              await rpc.selectImage({ account: info.account, model }, { location })
             } catch (error) {
               fail(error)
             }

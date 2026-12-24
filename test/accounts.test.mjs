@@ -89,11 +89,11 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
       }
       return handlers.images({}, call)
     },
-    selectImage(model) {
+    selectImage(model, account) {
       const call = {
         error: (type, message, data) => ({ type, message, data }),
       }
-      return handlers.selectImage({ model }, call)
+      return handlers.selectImage({ account, model }, call)
     },
   }
 }
@@ -205,7 +205,8 @@ test("accounts on one gateway isolate aliases, late responses and image selectio
   await f.switchTo("a")
   f.requests[0].reply(list)
   await setImmediate()
-  assert.equal((await f.imageModels()).current, "gpt-image-1")
+  const aPicker = await f.imageModels()
+  assert.equal(aPicker.current, "gpt-image-1")
   f.accounts.get("a").label = "Sub2API 3"
   f.notify("a")
   await setImmediate()
@@ -222,10 +223,17 @@ test("accounts on one gateway isolate aliases, late responses and image selectio
   f.billing()[0].reply({ effective_rate_multiplier: 5 })
   assert.equal(f.model("gpt-test-fast"), undefined)
   assert.equal(f.model().cost[0].input, 4)
+  assert.deepEqual(await f.selectImage("gpt-image-1", aPicker.account), {
+    type: "stale",
+    message: "Image model picker is outdated; open it again",
+    data: {},
+  })
+  assert.equal(f.storage.get("imageModel/b"), undefined)
+  const bPicker = await f.imageModels()
+  assert.equal(bPicker.current, "gpt-image-2")
+  assert.deepEqual(await f.selectImage("missing", bPicker.account), { type: "unknown", message: 'Unknown Sub2API image model "missing"', data: { model: "missing" } })
   assert.equal((await f.imageModels()).current, "gpt-image-2")
-  assert.deepEqual(await f.selectImage("missing"), { type: "unknown", message: 'Unknown Sub2API image model "missing"', data: { model: "missing" } })
-  assert.equal((await f.imageModels()).current, "gpt-image-2")
-  assert.deepEqual(await f.selectImage("gpt-image-1"), { model: "gpt-image-1" })
+  assert.deepEqual(await f.selectImage("gpt-image-1", bPicker.account), { model: "gpt-image-1" })
   assert.equal((await f.imageModels()).current, "gpt-image-1")
   assert.equal(f.storage.get("imageModel/a"), "gpt-image-1")
   assert.equal(f.storage.get("imageModel/b"), "gpt-image-1")

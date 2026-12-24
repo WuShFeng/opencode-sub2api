@@ -16,6 +16,7 @@
   "exports": {
     ".": "./dist/index.js",
     "./tui": "./tui.js",
+    "./rpc": "./dist/rpc.js",
     "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [

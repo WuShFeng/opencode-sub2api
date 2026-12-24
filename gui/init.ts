@@ -1,6 +1,7 @@
 import plugin from "@opencode/plugin"
 
 type ImageModels = {
+  account: string
   current: string
   models: { id: string; name: string }[]
 }
@@ -12,6 +13,7 @@ export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
   const Dialog = ctx.GetService("Dialog")
   const Toast = ctx.GetService("Toast")
+  const Composer = ctx.GetService("Composer")
   const title = "Select Sub2API image model"
 
   Server.OnEvent<Alias | { data: Alias }>("rpc.sub2api.alias").Connect(async (event) => {
@@ -32,9 +34,12 @@ export default plugin.defineWindow((ctx) => {
     title,
     description: "Select a Sub2API image model",
     section: "model",
+    requiresSession: true,
     slash: { name: "image" },
     async run() {
-      const result = await Server.RpcAsync<{ output: ImageModels }>("sub2api", "images", {})
+      const directory = Composer.Directory()
+      const target = directory ? { directory } : undefined
+      const result = await Server.RpcAsync<{ output: ImageModels }>("sub2api", "images", {}, target)
       if (!result.ok) return Toast.Error(title, result.error ?? "Failed to load Sub2API image models")
       const data = result.json?.output
       if (!data?.models.length) return Toast.Error(title, "No Sub2API image models are available")
@@ -48,7 +53,7 @@ export default plugin.defineWindow((ctx) => {
         })),
       })
       if (!model || model === data.current) return
-      const saved = await Server.RpcAsync("sub2api", "selectImage", { model })
+      const saved = await Server.RpcAsync("sub2api", "selectImage", { account: data.account, model }, target)
       if (!saved.ok) Toast.Error(title, saved.error ?? "Failed to save Sub2API image model")
     },
   })

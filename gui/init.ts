@@ -1,22 +1,20 @@
 import plugin from "@opencode/plugin"
 
-type ImageForm = {
-  id: string
-  sessionID: string
-  title: string
-  metadata?: { plugin?: string; kind?: string }
-  fields: { key: string; default?: string; options?: DialogSelectOption[] }[]
+type ImageModels = {
+  account: string
+  current: string
+  models: { id: string; name: string }[]
 }
 
-type Created = { form?: ImageForm; data?: { form: ImageForm } }
 type Alias = { credentialID: string; previous: string; label: string }
 type Integration = { data: { connections: { type: string; id?: string; label?: string }[] } }
 
 export default plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
-  const Sessions = ctx.GetService("Sessions")
   const Dialog = ctx.GetService("Dialog")
   const Toast = ctx.GetService("Toast")
+  const Composer = ctx.GetService("Composer")
+  const title = "Select Sub2API image model"
 
   Server.OnEvent<Alias | { data: Alias }>("rpc.sub2api.alias").Connect(async (event) => {
     if (event.type !== "rpc.sub2api.alias") return
@@ -31,27 +29,32 @@ export default plugin.defineWindow((ctx) => {
     if (!result.ok) Toast.Error("Sub2API account alias", result.error)
   })
 
-  Server.OnEvent<Created>("form.created").Connect(async (event) => {
-    const form = event.data.form ?? event.data.data?.form
-    if (form?.metadata?.plugin !== "sub2api.provider" || form.metadata.kind !== "image-model") return
-    const session = Sessions.Routed()
-    if (session?.id !== form.sessionID || session.serverId !== event.serverId) return
-    const field = form.fields.find((item) => item.key === "model")
-    if (!field?.options?.length) return
-    const model = await Dialog.SelectAsync({
-      title: form.title,
-      value: field.default,
-      placeholder: "Search image models",
-      options: field.options.map(({ value, label }) => ({
-        value,
-        label: value === field.default ? `✓ ${label}` : label,
-      })),
-    })
-    const path = `/api/session/${Server.EncodeUri(session.id)}/form/${Server.EncodeUri(form.id)}`
-    const target = { server: session.serverId }
-    const result = model
-      ? await Server.RequestAsync("POST", `${path}/reply`, { answer: { model } }, target)
-      : await Server.RequestAsync("DELETE", path, undefined, target)
-    if (!result.ok && result.status !== 404 && result.status !== 409) Toast.Error(form.title, result.error)
+  ctx.AddCommand({
+    id: "image",
+    title,
+    description: "Select a Sub2API image model",
+    section: "model",
+    requiresSession: true,
+    slash: { name: "image" },
+    async run() {
+      const directory = Composer.Directory()
+      const target = directory ? { directory } : undefined
+      const result = await Server.RpcAsync<{ output: ImageModels }>("sub2api", "images", {}, target)
+      if (!result.ok) return Toast.Error(title, result.error ?? "Failed to load Sub2API image models")
+      const data = result.json?.output
+      if (!data?.models.length) return Toast.Error(title, "No Sub2API image models are available")
+      const model = await Dialog.SelectAsync({
+        title,
+        value: data.current,
+        placeholder: "Search image models",
+        options: data.models.map(({ id, name }) => ({
+          value: id,
+          label: id === data.current ? `✓ ${name}` : name,
+        })),
+      })
+      if (!model || model === data.current) return
+      const saved = await Server.RpcAsync("sub2api", "selectImage", { account: data.account, model }, target)
+      if (!saved.ok) Toast.Error(title, saved.error ?? "Failed to save Sub2API image model")
+    },
   })
 })

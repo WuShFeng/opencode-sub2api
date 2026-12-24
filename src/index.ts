@@ -1,6 +1,7 @@
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { accountUpdates, imagePreferenceKey } from "./accounts.js"
 import { codexVersion } from "./codex.js"
+import { sub2apiRpc } from "./rpc.js"
 
 const PLUGIN_ID = "sub2api.provider"
 const PROVIDER_ID = "sub2api"
@@ -407,7 +408,6 @@ export default Plugin.define({
     let images: Model.Info[] = []
     let lastSignature = ""
     let disposed = false
-    const updateAccount = await accountUpdates(ctx, integrationID)
 
     await ctx.provider.transform((editor) => {
       editor.add({
@@ -563,50 +563,35 @@ export default Plugin.define({
       if (!disposed) await ctx.provider.reload()
     }
 
-    const handleImageFormReply = async (data: {
-      id: string
-      sessionID: string
-      answer: Record<string, unknown>
-    }) => {
-      try {
-        const choice = data.answer.model
-        if (typeof choice !== "string" || !images.some((model) => model.id === choice)) return
-        const form = await ctx.session.form.get({ sessionID: data.sessionID, formID: data.id })
-        if (disposed || !connection || form.metadata?.plugin !== PLUGIN_ID || form.metadata.kind !== "image-model") return
-        const key = preferenceKey(connection)
-        if (form.metadata.account === key) await setPreferredImageModel(key, choice)
-      } catch (error) {
-        console.error(`[${PLUGIN_ID}] failed to handle image model selection:`, error)
-      }
-    }
-
-    await ctx.command.transform((editor) => {
-      editor.add({
-        name: "image",
-        description: "Select a Sub2API image model",
-        execute: async ({ sessionID, prompt }) => {
-          if (prompt.text.trim()) throw new Error("Use /image without arguments to choose a model")
-          if (!connection || !images.length) throw new Error("No Sub2API image models are available")
-          const current = images.find((model) => model.id === preferredImageModel) ?? images[0]
-          await ctx.session.form.create({
-            sessionID,
-            title: "Select Sub2API image model",
-            metadata: { plugin: PLUGIN_ID, kind: "image-model", account: preferenceKey(connection) },
-            fields: [
-              {
-                key: "model",
-                title: "Image model",
-                description: `Current: ${current.name}`,
-                type: "string",
-                required: true,
-                default: current.id,
-                options: images.map(({ id, name }) => ({ value: id, label: name })),
-              },
-            ],
-          })
-        },
-      })
+    const rpc = await ctx.rpc.register(sub2apiRpc, {
+      images: async (_input, call) => {
+        if (!connection || !images.length) {
+          return call.error("unavailable", "No Sub2API image models are available", {})
+        }
+        const current = images.find((model) => model.id === preferredImageModel) ?? images[0]
+        return {
+          account: preferenceKey(connection),
+          current: current.id,
+          models: images.map((model) => ({ id: model.id, name: model.name })),
+        }
+      },
+      selectImage: async (input, call) => {
+        if (!connection || !images.length) {
+          return call.error("unavailable", "No Sub2API image models are available", {})
+        }
+        const value = input as { account?: unknown; model?: unknown }
+        if (trimmed(value.account) !== preferenceKey(connection)) {
+          return call.error("stale", "Image model picker is outdated; open it again", {})
+        }
+        const model = trimmed(value.model)
+        if (!model || !images.some((item) => item.id === model)) {
+          return call.error("unknown", `Unknown Sub2API image model "${model}"`, { model })
+        }
+        await setPreferredImageModel(preferenceKey(connection), model)
+        return { model }
+      },
     })
+    const updateAccount = await accountUpdates(ctx, integrationID, (alias) => rpc.events.emit("alias", alias))
 
     const activeCredential = async () => {
       const connection = await ctx.integration.connection.active(integrationID)
@@ -800,13 +785,9 @@ export default Plugin.define({
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ["credential.updated", "credential.switched", "integration.updated", "form.replied"],
+          types: ["credential.updated", "credential.switched", "integration.updated"],
           signal: controller.signal,
         })) {
-          if (event.type === "form.replied") {
-            void handleImageFormReply(event.data)
-            continue
-          }
           if (event.type !== "integration.updated" && event.data.integrationID !== integrationID) continue
           if (event.type === "credential.updated") {
             void updateAccount(event.data.credentialID).catch((error) => {

@@ -18,7 +18,8 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
   const requests = []
   const aliases = []
   const storage = new Map()
-  let active, transform, command, form, send, reloads = 0
+  const handlers = {}
+  let active, transform, send, reloads = 0
   const events = new ReadableStream({ start(controller) { send = (event) => controller.enqueue(event) } })
   t.mock.timers.enable({ apis: ["setInterval"] })
   t.mock.method(globalThis, "fetch", async (url, options) => {
@@ -51,11 +52,14 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
         resolve: async ({ id }) => ({ type: "key", key: `key-${id}`, metadata: { accountAlias: `  账号 ${id} ` } }),
       },
     },
-    rpc: { register: () => ({ events: { emit: (_, alias) => aliases.push(alias) } }) },
+    rpc: {
+      register: async (_, value) => {
+        Object.assign(handlers, value)
+        return { events: { emit: async (_, alias) => { aliases.push(alias) } } }
+      },
+    },
     storage: { get: (key) => storage.get(key), set: (key, value) => storage.set(key, value), remove: (key) => storage.delete(key) },
     provider: { transform: (fn) => { transform = fn }, reload() { reloads++ } },
-    command: { transform: (fn) => fn({ add: (value) => { command = value } }) },
-    session: { form: { create: (value) => { form = value }, get: async () => form } },
     event: { subscribe: () => events },
   })
   t.after(cleanup)
@@ -79,13 +83,17 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
       transform({ add: (provider) => { models = provider.models } })
       return models.find((model) => model.id === id)
     },
-    async picker() {
-      await command.execute({ sessionID: "s", prompt: { text: "" } })
-      return form.fields[0].default
+    imageModels() {
+      const call = {
+        error: (type, message, data) => ({ type, message, data }),
+      }
+      return handlers.images({}, call)
     },
-    async choose(model) {
-      send({ type: "form.replied", data: { sessionID: "s", id: "form", answer: { model } } })
-      await setImmediate()
+    selectImage(model, account) {
+      const call = {
+        error: (type, message, data) => ({ type, message, data }),
+      }
+      return handlers.selectImage({ account, model }, call)
     },
   }
 }
@@ -197,13 +205,15 @@ test("accounts on one gateway isolate aliases, late responses and image selectio
   await f.switchTo("a")
   f.requests[0].reply(list)
   await setImmediate()
-  assert.equal(await f.picker(), "gpt-image-1")
+  const aPicker = await f.imageModels()
+  assert.equal(aPicker.current, "gpt-image-1")
   f.accounts.get("a").label = "Sub2API 3"
   f.notify("a")
   await setImmediate()
   assert.equal(f.requests.length, 3)
   await f.switchTo("b")
   assert.equal(f.model(), undefined)
+  assert.deepEqual(await f.imageModels(), { type: "unavailable", message: "No Sub2API image models are available", data: {} })
   assert.ok(f.requests[1].signal.aborted && f.requests[2].signal.aborted)
   f.manifests()[1].reply({ models: [{ slug: "gpt-test", supported_reasoning_levels: ["low"] }] })
   f.billing()[1].reply({ effective_rate_multiplier: 2 })
@@ -211,17 +221,27 @@ test("accounts on one gateway isolate aliases, late responses and image selectio
   await setImmediate()
   f.manifests()[0].reply(manifest)
   f.billing()[0].reply({ effective_rate_multiplier: 5 })
-  await f.choose("gpt-image-1") // stale form from account A
   assert.equal(f.model("gpt-test-fast"), undefined)
   assert.equal(f.model().cost[0].input, 4)
-  assert.equal(await f.picker(), "gpt-image-2")
-  await f.choose("gpt-image-1")
-  assert.equal(await f.picker(), "gpt-image-1")
+  assert.deepEqual(await f.selectImage("gpt-image-1", aPicker.account), {
+    type: "stale",
+    message: "Image model picker is outdated; open it again",
+    data: {},
+  })
+  assert.equal(f.storage.get("imageModel/b"), undefined)
+  const bPicker = await f.imageModels()
+  assert.equal(bPicker.current, "gpt-image-2")
+  assert.deepEqual(await f.selectImage("missing", bPicker.account), { type: "unknown", message: 'Unknown Sub2API image model "missing"', data: { model: "missing" } })
+  assert.equal((await f.imageModels()).current, "gpt-image-2")
+  assert.deepEqual(await f.selectImage("gpt-image-1", bPicker.account), { model: "gpt-image-1" })
+  assert.equal((await f.imageModels()).current, "gpt-image-1")
+  assert.equal(f.storage.get("imageModel/a"), "gpt-image-1")
+  assert.equal(f.storage.get("imageModel/b"), "gpt-image-1")
   assert.deepEqual(f.aliases.map((value) => value.label), ["账号 a", "账号 b"])
   f.accounts.delete("a")
   f.notify("a")
   await setImmediate()
-  assert.deepEqual([...f.storage.values()], ["gpt-image-1"])
+  assert.deepEqual([...f.storage.entries()], [["imageModel/b", "gpt-image-1"]])
   assert.equal(f.requests.length, 6)
 })
 

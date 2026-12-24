@@ -14,7 +14,7 @@ For one project only, add `"opencode-sub2api@latest"` to `plugins` in the projec
 
 ## Connect
 
-**Desktop 2.6+:** Enable **Sub2API** in **Settings → Extensions → Plugins** before connecting to use account aliases and image model search.
+**Desktop 2.6+:** Enable **Sub2API** in **Settings → Extensions → Plugins** before connecting to use `/image`, account aliases and the searchable image model picker.
 
 Run `/connect`, choose **Sub2API → Sub2API API Key**, and enter your gateway URL (e.g. `https://api.example.com/v1`) and API key. Optionally name the account. Repeat for additional accounts.
 
@@ -23,4 +23,4 @@ Alternatively, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode serv
 ## Choose a model
 
 - `/models` — Choose a chat model under `sub2api/`. Options like `max` and Fast appear once the gateway reports support.
-- `/image` — Choose an image model. The plugin defaults to the newest available model and remembers your choice per account.
+- `/image` — Open the image model picker directly, like `/model`. The plugin defaults to the newest available model and remembers your choice per account.

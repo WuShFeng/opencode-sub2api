@@ -266,6 +266,7 @@ function modelDevProviderIDs(id: string, ownedBy?: unknown) {
   return uniqueStrings(result)
 }
 
+// Cache is scoped to one plugin setup and shared across its accounts.
 function createModelDevProviderLoader() {
   const cache = new Map<string, { timestamp: number; models: ModelCatalog }>()
   return async (providerID: string, signal: AbortSignal): Promise<ModelCatalog> => {
@@ -288,6 +289,14 @@ function createModelDevProviderLoader() {
       return cached?.models ?? {}
     }
   }
+}
+
+function isGptModel(model: Model.Info) {
+  return (
+    /^gpt(?:-|$)/.test(String(model.family ?? "")) ||
+    /(^|[/.])gpt-/.test(String(model.id)) ||
+    /(^|[/.])gpt-/.test(String(model.modelID ?? ""))
+  )
 }
 
 function contextPriceTierCap(cost: Model.Info["cost"]) {
@@ -446,16 +455,19 @@ export default Plugin.define({
     // OpenCode's built-in openai-context-caps plugin mistakes context pricing tiers
     // for hard input limits on gpt-* models. Restore only models it capped.
     await ctx.model.transform((editor) => {
-      const models = new Map(chat.map((model) => [String(model.id), model]))
+      const expectedModels = new Map(chat.map((model) => [String(model.id), model]))
+      const rawModels = editor.provider.get(providerID)?.models
       for (const model of editor.list(providerID)) {
-        const expected = models.get(String(model.id))
-        const cap = expected && contextPriceTierCap(expected.cost)
+        const expected = expectedModels.get(String(model.id))
+        const raw = rawModels?.get(String(model.id))
+        const cap = raw && isGptModel(raw) ? contextPriceTierCap(raw.cost) : undefined
         if (
           !expected ||
+          !raw ||
           cap === undefined ||
           model.limit.input !== cap ||
-          model.limit.output !== expected.limit.output ||
-          model.limit.context !== Math.min(expected.limit.context, cap + expected.limit.output)
+          model.limit.output !== raw.limit.output ||
+          model.limit.context !== Math.min(raw.limit.context || Infinity, cap + raw.limit.output)
         ) continue
         editor.update(providerID, model.id, (target) => {
           target.limit = { ...expected.limit }
@@ -579,14 +591,14 @@ export default Plugin.define({
       imagePreferenceKey(active.type === "credential" ? active.id : `env/${active.name}`)
 
     let preferenceQueue: Promise<void> = Promise.resolve()
-    const loadPreference = (key: string) => {
+    const loadPreference = (key: string, isCurrent: () => boolean) => {
       const load = async () => {
         try {
           const saved = trimmed(await ctx.storage.get(key))
-          if (saved) return saved
+          if (saved || !isCurrent()) return saved || undefined
           // Migrate the old shared preference only to the first active account.
           const legacy = trimmed(await ctx.storage.get(IMAGE_MODEL_STORAGE_KEY))
-          if (!legacy) return
+          if (!legacy || !isCurrent()) return
           await ctx.storage.set(key, legacy)
           try {
             await ctx.storage.remove(IMAGE_MODEL_STORAGE_KEY)
@@ -609,9 +621,18 @@ export default Plugin.define({
       } catch (error) {
         console.error(`[${PLUGIN_ID}] failed to save image model preference:`, error)
       }
-      if (disposed || !connection || preferenceKey(connection) !== key) return
+      if (
+        disposed ||
+        !connection ||
+        preferenceKey(connection) !== key ||
+        !images.some((model) => model.id === id)
+      ) return
       preferredImageModel = id
-      await ctx.provider.reload()
+      try {
+        await ctx.provider.reload()
+      } catch (error) {
+        console.error(`[${PLUGIN_ID}] failed to reload image model preference:`, error)
+      }
     }
 
     const rpc = await ctx.rpc.register(sub2apiRpc, {
@@ -814,7 +835,7 @@ export default Plugin.define({
 
         current?.cancel()
         current = undefined
-        const hadModels = !!lastSignature
+        const hadModels = !!lastSignature || chat.length > 0 || images.length > 0
         chat = []
         images = []
         preferredImageModel = undefined
@@ -833,8 +854,9 @@ export default Plugin.define({
           return
         }
         warnedMissingBaseURL = false
-        const preferred = await loadPreference(preferenceKey(active))
-        if (disposed || check !== revision) return
+        const isCurrent = () => !disposed && check === revision
+        const preferred = await loadPreference(preferenceKey(active), isCurrent)
+        if (!isCurrent()) return
         preferredImageModel = preferred
         connection = active
         providerURL = baseURL

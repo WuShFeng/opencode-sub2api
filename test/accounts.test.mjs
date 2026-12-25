@@ -63,7 +63,7 @@ async function fixture(t, options = {}) {
   const storage = new Map()
   const handlers = {}
   const modelTransforms = []
-  let active, transform, send, reloads = 0, reloadError
+  let active, transform, send, reloads = 0, reloadPlan
   const registry = options.registry ?? (() => Response.json({ version: "0.180.1" }))
   const modelsDev = options.modelsDev ?? (() => Response.json(devData))
   t.mock.timers.enable({ apis: ["setInterval"] })
@@ -104,10 +104,10 @@ async function fixture(t, options = {}) {
       transform: (fn) => { transform = fn },
       reload() {
         reloads++
-        if (!reloadError) return Promise.resolve()
-        const error = reloadError
-        reloadError = undefined
-        return Promise.reject(error)
+        if (!reloadPlan) return Promise.resolve()
+        const plan = reloadPlan
+        reloadPlan = undefined
+        return plan()
       },
     },
     model: { transform: async (fn) => { modelTransforms.push(fn) } },
@@ -127,7 +127,13 @@ async function fixture(t, options = {}) {
   return {
     accounts, aliases, notify, storage, requests,
     reloads: () => reloads,
-    failNextReload() { reloadError = new Error("reload failed") },
+    failNextReload() { reloadPlan = () => Promise.reject(new Error("reload failed")) },
+    deferNextReload() {
+      let resolve
+      const promise = new Promise((done) => { resolve = done })
+      reloadPlan = () => promise
+      return { resolve }
+    },
     reply(match, data, status = 200) {
       const request = requests.find(
         (item) =>
@@ -159,11 +165,21 @@ async function fixture(t, options = {}) {
           models = provider.models.map((model) => ({ ...model, limit: { ...model.limit } }))
         },
       })
-      prepare?.(models)
+      const clone = (model) => ({ ...model, limit: { ...model.limit } })
+      const raw = new Map(models.map((model) => [String(model.id), clone(model)]))
+      prepare?.(models, raw)
       const groups = new Map([["sub2api", models], ["other", extras]])
+      const rawGroups = new Map([["sub2api", raw], ["other", new Map(extras.map((model) => [String(model.id), model]))]])
       for (const fn of modelTransforms) {
         fn({
           list: (providerID) => (providerID ? groups.get(String(providerID)) ?? [] : [...models, ...extras]),
+          provider: {
+            get: (providerID) => {
+              const entries = rawGroups.get(String(providerID))
+              return entries ? { models: entries } : undefined
+            },
+            list: () => [...rawGroups.entries()].map(([id, entries]) => ({ provider: { id }, models: entries })),
+          },
           update: (providerID, id, update) => {
             const model = groups.get(String(providerID))?.find((item) => item.id === id)
             if (model) update(model)
@@ -202,19 +218,28 @@ test("loads gateway metadata and restores capped context limits", async (t) => {
   assert.equal(f.model("gpt-fallback").limit.context, 272_000)
 
   const foreign = {
-    id: "gpt-other",
+    id: "gpt-test",
     providerID: "other",
     limit: { context: 304_000, input: 272_000, output: 32_000 },
   }
-  const { models, extras } = f.applyModelTransforms((items) => {
-    for (const model of items) {
-      if (!model.id.startsWith("gpt-test")) continue
-      model.limit = {
-        ...model.limit,
-        input: 272_000,
-        context: Math.min(model.limit.context, 272_000 + model.limit.output),
-      }
+  const { models, extras } = f.applyModelTransforms((items, raw) => {
+    const rawAstra = raw.get("gpt-test")
+    rawAstra.limit = { ...rawAstra.limit, context: 300_000 }
+    const astra = items.find((model) => model.id === "gpt-test")
+    astra.limit = { ...astra.limit, context: 300_000, input: 272_000 }
+
+    const rawFast = raw.get("gpt-test-fast")
+    rawFast.limit = { ...rawFast.limit, output: 64_000 }
+    const fast = items.find((model) => model.id === "gpt-test-fast")
+    fast.limit = {
+      ...fast.limit,
+      output: 64_000,
+      input: 272_000,
+      context: Math.min(fast.limit.context, 272_000 + 64_000),
     }
+
+    const fallback = items.find((model) => model.id === "gpt-fallback")
+    fallback.limit = { ...fallback.limit, context: 500_000 }
   }, [foreign])
   for (const id of ["gpt-test", "gpt-test-fast"]) {
     assert.deepEqual(models.find((model) => model.id === id).limit, {
@@ -222,6 +247,7 @@ test("loads gateway metadata and restores capped context limits", async (t) => {
       output: 32_000,
     })
   }
+  assert.equal(models.find((model) => model.id === "gpt-fallback").limit.context, 500_000)
   assert.deepEqual(extras[0].limit, { context: 304_000, input: 272_000, output: 32_000 })
 })
 
@@ -285,6 +311,26 @@ test("failed provider reload retries on the next publish", async (t) => {
   await settle()
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
   assert.equal(f.reloads(), reloads + 2)
+})
+
+test("account switch clears models while a publish reload is pending", async (t) => {
+  const f = await fixture(t)
+  const pending = f.deferNextReload()
+  await f.switchTo("a")
+  f.reply("/models", list)
+  await settle()
+  assert.equal(f.model().limit.context, 872_000)
+  assert.equal(f.reloads(), 1)
+
+  await f.switchTo("b")
+  await settle()
+  assert.equal(f.model(), undefined)
+  assert.equal(f.reloads(), 2)
+
+  pending.resolve()
+  await settle()
+  assert.equal(f.model(), undefined)
+  assert.equal(f.reloads(), 2)
 })
 
 test("accounts isolate aliases, image preferences and late responses", async (t) => {

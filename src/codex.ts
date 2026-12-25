@@ -2,6 +2,7 @@ const CODEX_LATEST_URL = "https://registry.npmjs.org/@openai%2Fcodex/latest"
 const FALLBACK_CODEX_VERSION = "0.179.0"
 const VERSION_TTL_MS = 24 * 60 * 60 * 1000
 
+// Cache is scoped to one plugin setup and shared across its accounts.
 export function createCodexVersion() {
   let cached: { version: string; expires: number } | undefined
   let pending: Promise<string> | undefined

@@ -423,6 +423,26 @@ export default Plugin.define({
       })
     })
 
+    // OpenCode's built-in openai-context-caps plugin mistakes context pricing tiers
+    // for hard input limits on gpt-* models. Restore our gateway-provided limits.
+    await ctx.model.transform((editor) => {
+      const limits = new Map(chat.map((model) => [String(model.id), model.limit]))
+      for (const model of editor.list(providerID)) {
+        const limit = limits.get(String(model.id))
+        if (!limit) continue
+        if (
+          model.limit.context === limit.context &&
+          model.limit.input === limit.input &&
+          model.limit.output === limit.output
+        ) continue
+        editor.update(providerID, model.id, (target) => {
+          target.limit = limit.input === undefined
+            ? { context: limit.context, output: limit.output }
+            : { context: limit.context, input: limit.input, output: limit.output }
+        })
+      }
+    })
+
     const buildModels = (
       baseURL: string,
       listed: Map<string, RemoteModel>,

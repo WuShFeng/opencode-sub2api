@@ -19,6 +19,7 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
   const aliases = []
   const storage = new Map()
   const handlers = {}
+  const modelTransforms = []
   let active, transform, send, reloads = 0
   const events = new ReadableStream({ start(controller) { send = (event) => controller.enqueue(event) } })
   t.mock.timers.enable({ apis: ["setInterval"] })
@@ -60,6 +61,7 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
     },
     storage: { get: (key) => storage.get(key), set: (key, value) => storage.set(key, value), remove: (key) => storage.delete(key) },
     provider: { transform: (fn) => { transform = fn }, reload() { reloads++ } },
+    model: { transform: async (fn) => { modelTransforms.push(fn) } },
     event: { subscribe: () => events },
   })
   t.after(cleanup)
@@ -82,6 +84,26 @@ async function fixture(t, registry = () => Response.json({ version: "0.180.1" })
       let models
       transform({ add: (provider) => { models = provider.models } })
       return models.find((model) => model.id === id)
+    },
+    applyModelTransforms(prepare) {
+      let models
+      transform({
+        add: (provider) => {
+          models = provider.models.map((model) => ({ ...model, limit: { ...model.limit } }))
+        },
+      })
+      prepare?.(models)
+      for (const fn of modelTransforms) {
+        fn({
+          list: (providerID) => (providerID === "sub2api" ? models : []),
+          get: (providerID, id) => (providerID === "sub2api" ? models.find((model) => model.id === id) : undefined),
+          update: (providerID, id, update) => {
+            const model = providerID === "sub2api" && models.find((item) => item.id === id)
+            if (model) update(model)
+          },
+        })
+      }
+      return models
     },
     imageModels() {
       const call = {
@@ -270,3 +292,38 @@ for (const { name, fields, expected } of [
     assert.equal(f.model("gpt-test").limit.context, expected)
   })
 }
+
+test("restores gateway context limit after OpenCode openai-context-caps", async (t) => {
+  const f = await fixture(t)
+  await f.switchTo("a")
+  f.requests[0].reply({
+    data: [{ id: "gpt-6.3-astra", context_window: 272_000, max_context_window: 872_000 }],
+  })
+  await setImmediate()
+  f.manifests()[0].reply({
+    models: [
+      {
+        slug: "gpt-6.3-astra",
+        context_window: 272_000,
+        max_context_window: 872_000,
+        supported_reasoning_levels: ["high"],
+      },
+    ],
+  })
+  await setImmediate()
+  assert.equal(f.model("gpt-6.3-astra").limit.context, 872_000)
+  const models = f.applyModelTransforms((items) => {
+    for (const model of items) {
+      if (model.id !== "gpt-6.3-astra") continue
+      model.limit = {
+        ...model.limit,
+        input: 272_000,
+        context: Math.min(model.limit.context, 272_000 + model.limit.output),
+      }
+    }
+  })
+  assert.deepEqual(models.find((model) => model.id === "gpt-6.3-astra").limit, {
+    context: 872_000,
+    output: 32_000,
+  })
+})

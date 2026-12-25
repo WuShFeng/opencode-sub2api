@@ -1,6 +1,6 @@
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { accountUpdates, imagePreferenceKey } from "./accounts.js"
-import { codexVersion } from "./codex.js"
+import { createCodexVersion } from "./codex.js"
 import { sub2apiRpc } from "./rpc.js"
 
 const PLUGIN_ID = "sub2api.provider"
@@ -50,8 +50,6 @@ type PriceParts = {
 }
 
 type ModelCost = Model.Info["cost"][number]
-
-const modelDevProviders = new Map<string, { timestamp: number; models: ModelCatalog }>()
 
 function trimmed(value: unknown) {
   return typeof value === "string" ? value.trim() : ""
@@ -268,25 +266,45 @@ function modelDevProviderIDs(id: string, ownedBy?: unknown) {
   return uniqueStrings(result)
 }
 
-async function loadModelDevProvider(providerID: string, signal: AbortSignal): Promise<ModelCatalog> {
-  const now = Date.now()
-  const cached = modelDevProviders.get(providerID)
-  if (cached && now - cached.timestamp < MODELS_DEV_CACHE_MS) return cached.models
-  try {
-    const response = await fetch(`${MODELS_DEV_PROVIDERS_URL}/${encodeURIComponent(providerID)}.json`, {
-      headers: { Accept: "application/json", "User-Agent": "opencode-sub2api" },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-    })
-    if (!response.ok) {
-      await response.body?.cancel()
+function createModelDevProviderLoader() {
+  const cache = new Map<string, { timestamp: number; models: ModelCatalog }>()
+  return async (providerID: string, signal: AbortSignal): Promise<ModelCatalog> => {
+    const now = Date.now()
+    const cached = cache.get(providerID)
+    if (cached && now - cached.timestamp < MODELS_DEV_CACHE_MS) return cached.models
+    try {
+      const response = await fetch(`${MODELS_DEV_PROVIDERS_URL}/${encodeURIComponent(providerID)}.json`, {
+        headers: { Accept: "application/json", "User-Agent": "opencode-sub2api" },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      })
+      if (!response.ok) {
+        await response.body?.cancel()
+        return cached?.models ?? {}
+      }
+      const models = recordValue(recordValue(await response.json())?.models) ?? {}
+      if (!signal.aborted) cache.set(providerID, { timestamp: Date.now(), models })
+      return models
+    } catch {
       return cached?.models ?? {}
     }
-    const models = recordValue(recordValue(await response.json())?.models) ?? {}
-    if (!signal.aborted) modelDevProviders.set(providerID, { timestamp: now, models })
-    return models
-  } catch {
-    return cached?.models ?? {}
   }
+}
+
+function contextPriceTierCap(cost: Model.Info["cost"]) {
+  const base = cost.find((entry) => !entry.tier)
+  if (!base) return
+  let cap = Infinity
+  for (const entry of cost) {
+    if (!entry.tier || entry.tier.size <= 0) continue
+    if (
+      entry.input <= base.input &&
+      entry.output <= base.output &&
+      entry.cache.read <= base.cache.read &&
+      entry.cache.write <= base.cache.write
+    ) continue
+    cap = Math.min(cap, entry.tier.size)
+  }
+  return Number.isFinite(cap) ? cap : undefined
 }
 
 function serviceTierFactor(cost: unknown, serviceTier: string | undefined) {
@@ -372,6 +390,8 @@ export default Plugin.define({
 
     const providerID = Provider.ID.make(PROVIDER_ID)
     const integrationID = Integration.ID.make(PROVIDER_ID)
+    const loadModelDevProvider = createModelDevProviderLoader()
+    const codexVersion = createCodexVersion()
 
     await ctx.integration.transform((editor) => {
       const alias = { type: "string", key: "accountAlias", title: "Account alias (optional)", required: false } as const
@@ -424,21 +444,21 @@ export default Plugin.define({
     })
 
     // OpenCode's built-in openai-context-caps plugin mistakes context pricing tiers
-    // for hard input limits on gpt-* models. Restore our gateway-provided limits.
+    // for hard input limits on gpt-* models. Restore only models it capped.
     await ctx.model.transform((editor) => {
-      const limits = new Map(chat.map((model) => [String(model.id), model.limit]))
+      const models = new Map(chat.map((model) => [String(model.id), model]))
       for (const model of editor.list(providerID)) {
-        const limit = limits.get(String(model.id))
-        if (!limit) continue
+        const expected = models.get(String(model.id))
+        const cap = expected && contextPriceTierCap(expected.cost)
         if (
-          model.limit.context === limit.context &&
-          model.limit.input === limit.input &&
-          model.limit.output === limit.output
+          !expected ||
+          cap === undefined ||
+          model.limit.input !== cap ||
+          model.limit.output !== expected.limit.output ||
+          model.limit.context !== Math.min(expected.limit.context, cap + expected.limit.output)
         ) continue
         editor.update(providerID, model.id, (target) => {
-          target.limit = limit.input === undefined
-            ? { context: limit.context, output: limit.output }
-            : { context: limit.context, input: limit.input, output: limit.output }
+          target.limit = { ...expected.limit }
         })
       }
     })
@@ -558,29 +578,40 @@ export default Plugin.define({
     const preferenceKey = (active: NonNullable<ActiveConnection>) =>
       imagePreferenceKey(active.type === "credential" ? active.id : `env/${active.name}`)
 
-    const loadPreference = async (key: string) => {
-      try {
-        const saved = trimmed(await ctx.storage.get(key))
-        if (saved) return saved
-        // Migrate the old shared preference only to the first active account.
-        const legacy = trimmed(await ctx.storage.get(IMAGE_MODEL_STORAGE_KEY))
-        if (!legacy) return
-        await ctx.storage.set(key, legacy)
-        await ctx.storage.remove(IMAGE_MODEL_STORAGE_KEY)
-        return legacy
-      } catch (error) {
-        console.error(`[${PLUGIN_ID}] failed to load image model preference:`, error)
+    let preferenceQueue: Promise<void> = Promise.resolve()
+    const loadPreference = (key: string) => {
+      const load = async () => {
+        try {
+          const saved = trimmed(await ctx.storage.get(key))
+          if (saved) return saved
+          // Migrate the old shared preference only to the first active account.
+          const legacy = trimmed(await ctx.storage.get(IMAGE_MODEL_STORAGE_KEY))
+          if (!legacy) return
+          await ctx.storage.set(key, legacy)
+          try {
+            await ctx.storage.remove(IMAGE_MODEL_STORAGE_KEY)
+          } catch (error) {
+            console.error(`[${PLUGIN_ID}] failed to remove legacy image model preference:`, error)
+          }
+          return legacy
+        } catch (error) {
+          console.error(`[${PLUGIN_ID}] failed to load image model preference:`, error)
+        }
       }
+      const result = preferenceQueue.then(load, load)
+      preferenceQueue = result.then(() => undefined, () => undefined)
+      return result
     }
 
     const setPreferredImageModel = async (key: string, id: string) => {
-      preferredImageModel = id
       try {
         await ctx.storage.set(key, id)
       } catch (error) {
         console.error(`[${PLUGIN_ID}] failed to save image model preference:`, error)
       }
-      if (!disposed) await ctx.provider.reload()
+      if (disposed || !connection || preferenceKey(connection) !== key) return
+      preferredImageModel = id
+      await ctx.provider.reload()
     }
 
     const rpc = await ctx.rpc.register(sub2apiRpc, {
@@ -600,14 +631,15 @@ export default Plugin.define({
           return call.error("unavailable", "No Sub2API image models are available", {})
         }
         const value = input as { account?: unknown; model?: unknown }
-        if (trimmed(value.account) !== preferenceKey(connection)) {
+        const key = preferenceKey(connection)
+        if (trimmed(value.account) !== key) {
           return call.error("stale", "Image model picker is outdated; open it again", {})
         }
         const model = trimmed(value.model)
         if (!model || !images.some((item) => item.id === model)) {
           return call.error("unknown", `Unknown Sub2API image model "${model}"`, { model })
         }
-        await setPreferredImageModel(preferenceKey(connection), model)
+        await setPreferredImageModel(key, model)
         return { model }
       },
     })
@@ -667,10 +699,22 @@ export default Plugin.define({
         if (signal.aborted) return
         const signature = JSON.stringify(models)
         if (signature === lastSignature) return
+        const previousChat = chat
+        const previousImages = images
+        const previousSignature = lastSignature
         chat = models.chat
         images = models.images
-        lastSignature = signature
-        await ctx.provider.reload()
+        try {
+          await ctx.provider.reload()
+          if (signal.aborted) return
+          lastSignature = signature
+        } catch (error) {
+          if (signal.aborted) return
+          chat = previousChat
+          images = previousImages
+          lastSignature = previousSignature
+          throw error
+        }
       }
 
       const schedulePublish = () => {

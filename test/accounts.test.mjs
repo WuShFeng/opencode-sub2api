@@ -16,7 +16,6 @@ const list = {
     { id: "gpt-image-2" },
   ],
 }
-const call = { error: (type, message, data) => ({ type, message, data }) }
 const manifest = {
   models: [
     {
@@ -33,35 +32,48 @@ const manifest = {
     },
   ],
 }
+const manifestLow = {
+  models: [
+    { slug: "gpt-test", context_window: 272_000, max_context_window: 872_000, supported_reasoning_levels: ["low"] },
+    { slug: "gpt-fallback", context_window: 272_000, supported_reasoning_levels: ["low"] },
+  ],
+}
+const devData = {
+  models: {
+    "gpt-test": {
+      release_date: "2026-01-01",
+      cost: {
+        text: {
+          input: { price: 2, overrides: [{ when: { context: { gt: 272_000 } }, price: 4 }] },
+          output: { price: 3 },
+        },
+      },
+    },
+    "gpt-fallback": { release_date: "2026-01-02" },
+    "gpt-image-2": { release_date: "2026-02-01" },
+  },
+}
+const manifestPath = (path) => path.startsWith("/models?")
+const call = { error: (type, message, data) => ({ type, message, data }) }
 
-async function fixture(t) {
+async function fixture(t, options = {}) {
   const accounts = new Map()
   const requests = []
   const aliases = []
   const storage = new Map()
   const handlers = {}
   const modelTransforms = []
-  let active, transform, send, reloads = 0
-  const events = new ReadableStream({ start(controller) { send = (event) => controller.enqueue(event) } })
+  let active, transform, send, reloads = 0, reloadError
+  const registry = options.registry ?? (() => Response.json({ version: "0.180.1" }))
+  const modelsDev = options.modelsDev ?? (() => Response.json(devData))
   t.mock.timers.enable({ apis: ["setInterval"] })
-  t.mock.method(globalThis, "fetch", async (url) => {
-    if (url === "https://registry.npmjs.org/@openai%2Fcodex/latest") return Response.json({ version: "0.180.1" })
-    if (url.startsWith("https://models.dev/")) {
-      const text = {
-        input: { price: 2, overrides: [{ when: { context: { gt: 272_000 } }, price: 4 }] },
-        output: { price: 3 },
-      }
-      return Response.json({
-        models: {
-          "gpt-test": { release_date: "2026-01-01", cost: { text } },
-          "gpt-fallback": { release_date: "2026-01-02", cost: { text } },
-          "gpt-image-2": { release_date: "2026-02-01" },
-        },
-      })
-    }
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url === "https://registry.npmjs.org/@openai%2Fcodex/latest") return registry()
+    if (url.startsWith("https://models.dev/")) return modelsDev()
     const { promise, resolve } = Promise.withResolvers()
     const request = {
       path: url.slice(gateway.length),
+      signal: init?.signal,
       done: false,
       reply(data, status = 200) {
         request.done = true
@@ -88,18 +100,40 @@ async function fixture(t) {
       },
     },
     storage: { get: (key) => storage.get(key), set: (key, value) => storage.set(key, value), remove: (key) => storage.delete(key) },
-    provider: { transform: (fn) => { transform = fn }, reload() { reloads++ } },
+    provider: {
+      transform: (fn) => { transform = fn },
+      reload() {
+        reloads++
+        if (!reloadError) return Promise.resolve()
+        const error = reloadError
+        reloadError = undefined
+        return Promise.reject(error)
+      },
+    },
     model: { transform: async (fn) => { modelTransforms.push(fn) } },
-    event: { subscribe: () => events },
+    event: {
+      subscribe: ({ signal } = {}) => new ReadableStream({
+        start(controller) {
+          send = (event) => controller.enqueue(event)
+          signal?.addEventListener("abort", () => {
+            try { controller.close() } catch {}
+          }, { once: true })
+        },
+      }),
+    },
   })
   t.after(cleanup)
   const notify = (id, type = "credential.updated") => send({ type, data: { integrationID: "sub2api", credentialID: id } })
   return {
-    accounts, aliases, notify, storage,
+    accounts, aliases, notify, storage, requests,
     reloads: () => reloads,
+    failNextReload() { reloadError = new Error("reload failed") },
     reply(match, data, status = 200) {
       const request = requests.find(
-        (item) => !item.done && (typeof match === "function" ? match(item.path) : item.path === match),
+        (item) =>
+          !item.done &&
+          !item.signal?.aborted &&
+          (typeof match === "function" ? match(item.path) : item.path === match),
       )
       assert.ok(request, "expected a pending request")
       request.reply(data, status)
@@ -118,7 +152,7 @@ async function fixture(t) {
       transform({ add: (provider) => { models = provider.models } })
       return models.find((model) => model.id === id)
     },
-    applyModelTransforms(prepare) {
+    applyModelTransforms(prepare, extras = []) {
       let models
       transform({
         add: (provider) => {
@@ -126,16 +160,17 @@ async function fixture(t) {
         },
       })
       prepare?.(models)
+      const groups = new Map([["sub2api", models], ["other", extras]])
       for (const fn of modelTransforms) {
         fn({
-          list: (providerID) => (providerID === "sub2api" ? models : []),
+          list: (providerID) => (providerID ? groups.get(String(providerID)) ?? [] : [...models, ...extras]),
           update: (providerID, id, update) => {
-            const model = providerID === "sub2api" && models.find((item) => item.id === id)
+            const model = groups.get(String(providerID))?.find((item) => item.id === id)
             if (model) update(model)
           },
         })
       }
-      return models
+      return { models, extras }
     },
     images() {
       return handlers.images({}, call)
@@ -146,7 +181,7 @@ async function fixture(t) {
   }
 }
 
-test("loads gateway metadata and restores context limits after OpenAI context caps", async (t) => {
+test("loads gateway metadata and restores capped context limits", async (t) => {
   const f = await fixture(t)
   await f.switchTo("a")
   f.reply("/models", list)
@@ -154,7 +189,7 @@ test("loads gateway metadata and restores context limits after OpenAI context ca
   assert.equal(f.model("gpt-test").limit.context, 872_000)
   assert.equal(f.model("gpt-fallback").limit.context, 272_000)
 
-  f.reply((path) => path.startsWith("/models?"), manifest)
+  f.reply(manifestPath, manifest)
   f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
   await settle()
   const astra = f.model("gpt-test")
@@ -166,26 +201,36 @@ test("loads gateway metadata and restores context limits after OpenAI context ca
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
   assert.equal(f.model("gpt-fallback").limit.context, 272_000)
 
-  const models = f.applyModelTransforms((items) => {
-    const model = items.find((item) => item.id === "gpt-test")
-    model.limit = {
-      ...model.limit,
-      input: 272_000,
-      context: Math.min(model.limit.context, 272_000 + model.limit.output),
+  const foreign = {
+    id: "gpt-other",
+    providerID: "other",
+    limit: { context: 304_000, input: 272_000, output: 32_000 },
+  }
+  const { models, extras } = f.applyModelTransforms((items) => {
+    for (const model of items) {
+      if (!model.id.startsWith("gpt-test")) continue
+      model.limit = {
+        ...model.limit,
+        input: 272_000,
+        context: Math.min(model.limit.context, 272_000 + model.limit.output),
+      }
     }
-  })
-  assert.deepEqual(models.find((model) => model.id === "gpt-test").limit, {
-    context: 872_000,
-    output: 32_000,
-  })
+  }, [foreign])
+  for (const id of ["gpt-test", "gpt-test-fast"]) {
+    assert.deepEqual(models.find((model) => model.id === id).limit, {
+      context: 872_000,
+      output: 32_000,
+    })
+  }
+  assert.deepEqual(extras[0].limit, { context: 304_000, input: 272_000, output: 32_000 })
 })
 
-test("refresh keeps the last good catalog and avoids reloads when unchanged", async (t) => {
+test("refresh keeps the last good catalog and picks up manifest changes", async (t) => {
   const f = await fixture(t)
   t.mock.method(console, "error", () => {})
   await f.switchTo("a")
   f.reply("/models", list)
-  f.reply((path) => path.startsWith("/models?"), manifest)
+  f.reply(manifestPath, manifest)
   f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
   await settle()
   const reloads = f.reloads()
@@ -194,7 +239,7 @@ test("refresh keeps the last good catalog and avoids reloads when unchanged", as
   t.mock.timers.tick(5000)
   await setImmediate()
   f.reply("/models", list)
-  f.reply((path) => path.startsWith("/models?"), manifest)
+  f.reply(manifestPath, manifest)
   f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
   await settle()
   assert.equal(f.reloads(), reloads)
@@ -203,14 +248,46 @@ test("refresh keeps the last good catalog and avoids reloads when unchanged", as
   t.mock.timers.tick(5000)
   await setImmediate()
   f.reply("/models", { error: "unavailable" }, 503)
-  f.reply((path) => path.startsWith("/models?"), { error: "unavailable" }, 503)
+  f.reply(manifestPath, { error: "unavailable" }, 503)
   f.reply("/sub2api/billing", { error: "unavailable" }, 503)
   await settle()
   assert.equal(f.reloads(), reloads)
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+
+  t.mock.timers.tick(5000)
+  await setImmediate()
+  f.reply("/models", list)
+  f.reply(manifestPath, manifestLow)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  await settle()
+  assert.equal(f.model("gpt-test-fast"), undefined)
+  assert.deepEqual(f.model("gpt-test").variants.map((variant) => variant.id), ["low"])
 })
 
-test("accounts isolate aliases and image preferences", async (t) => {
+test("failed provider reload retries on the next publish", async (t) => {
+  const f = await fixture(t)
+  t.mock.method(console, "error", () => {})
+  await f.switchTo("a")
+  f.reply("/models", list)
+  await settle()
+  const reloads = f.reloads()
+  f.failNextReload()
+  f.reply(manifestPath, manifest)
+  await settle()
+  assert.equal(f.model("gpt-test-fast"), undefined)
+  assert.equal(f.reloads(), reloads + 1)
+
+  t.mock.timers.tick(5000)
+  await setImmediate()
+  f.reply("/models", list)
+  f.reply(manifestPath, manifest)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  await settle()
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  assert.equal(f.reloads(), reloads + 2)
+})
+
+test("accounts isolate aliases, image preferences and late responses", async (t) => {
   const f = await fixture(t)
   f.storage.set("imageModel", "gpt-image-1")
   await f.switchTo("a")
@@ -227,8 +304,19 @@ test("accounts isolate aliases and image preferences", async (t) => {
     message: "No Sub2API image models are available",
     data: {},
   })
+  const aborted = f.requests.filter((request) => !request.done && request.signal?.aborted)
+  assert.ok(aborted.length >= 2)
+  for (const request of aborted) {
+    if (request.path === "/sub2api/billing") request.reply({ effective_rate_multiplier: 5 })
+    else request.reply(manifestLow)
+  }
   f.reply("/models", list)
+  f.reply(manifestPath, manifest)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 2 })
   await settle()
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 4)
+  assert.deepEqual(f.model("gpt-test").variants.map((variant) => variant.id), ["high", "max"])
+
   const bPicker = await f.images()
   assert.equal(bPicker.current, "gpt-image-2")
   assert.deepEqual(await f.selectImage("missing", bPicker.account), {
@@ -242,12 +330,63 @@ test("accounts isolate aliases and image preferences", async (t) => {
     data: {},
   })
   assert.deepEqual(await f.selectImage("gpt-image-1", bPicker.account), { model: "gpt-image-1" })
-  assert.equal(f.storage.get("imageModel/a"), "gpt-image-1")
   assert.equal(f.storage.get("imageModel/b"), "gpt-image-1")
   assert.deepEqual(f.aliases.map((value) => value.label), ["账号 a", "账号 b"])
+
+  f.accounts.get("a").label = "Sub2API 3"
+  f.notify("a")
+  await settle()
+  assert.equal(f.aliases.length, 2)
 
   f.accounts.delete("a")
   f.notify("a")
   await settle()
   assert.deepEqual([...f.storage.entries()], [["imageModel/b", "gpt-image-1"]])
+})
+
+test("manifest waits for registry lookup while a missing billing endpoint is ignored", async (t) => {
+  const registry = Promise.withResolvers()
+  const f = await fixture(t, { registry: () => registry.promise })
+  const errors = t.mock.method(console, "error", () => {})
+  await f.switchTo("a")
+  f.reply("/models", list)
+  f.reply("/sub2api/billing", { error: "missing" }, 404)
+  await settle()
+  assert.equal(f.model().cost[0].input, 2)
+  assert.equal(f.requests.some((request) => manifestPath(request.path)), false)
+
+  registry.resolve(Response.json({ version: "0.180.1" }))
+  await settle()
+  f.reply(manifestPath, manifest)
+  await settle()
+  assert.equal(
+    f.requests.some((request) => request.path === "/models?format=codex&client_version=0.180.1" && !request.signal?.aborted),
+    true,
+  )
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 2)
+  assert.equal(errors.mock.callCount(), 0)
+})
+
+test("slow metadata merges across refresh ticks without blocking models", async (t) => {
+  const metadata = Promise.withResolvers()
+  const f = await fixture(t, { modelsDev: () => metadata.promise })
+  await f.switchTo("a")
+  f.reply("/models", list)
+  f.reply(manifestPath, manifest)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  await settle()
+  assert.equal(f.model("gpt-test").limit.context, 872_000)
+  assert.deepEqual(f.model("gpt-test").cost, [])
+
+  const reloads = f.reloads()
+  t.mock.timers.tick(5000)
+  await setImmediate()
+  f.reply("/models", list)
+  f.reply(manifestPath, manifest)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  metadata.resolve(Response.json(devData))
+  await settle()
+  assert.equal(f.model("gpt-test").cost[0].input, 3)
+  assert.equal(f.model("gpt-test").cost[1].tier.size, 272_000)
+  assert.ok(f.reloads() > reloads)
 })

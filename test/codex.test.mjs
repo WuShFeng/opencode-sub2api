@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { codexVersion } from "../dist/codex.js"
+import { createCodexVersion } from "../dist/codex.js"
 
 test("Codex version lookup retries failures, coalesces calls and expires after 24 hours", async (t) => {
+  const codexVersion = createCodexVersion()
   t.mock.timers.enable({ apis: ["Date"], now: 1 })
   const registry = t.mock.method(globalThis, "fetch", async () => Response.json({ version: "0.182.0" }))
   registry.mock.mockImplementationOnce(() => { throw new DOMException("timeout", "TimeoutError") })

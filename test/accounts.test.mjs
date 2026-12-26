@@ -4,14 +4,11 @@ import { setImmediate } from "node:timers/promises"
 import { test } from "node:test"
 import plugin from "../dist/index.js"
 
-const settle = async (rounds = 4) => {
-  for (let i = 0; i < rounds; i++) await setImmediate()
-}
 const gateway = "https://example.test/v1"
 const list = {
   data: [
-    { id: "gpt-test", context_window: 272_000, max_context_window: 872_000 },
-    { id: "gpt-fallback", context_window: 272_000 },
+    { id: "gpt-test" },
+    { id: "claude-only" },
     { id: "gpt-image-1" },
     { id: "gpt-image-2" },
   ],
@@ -20,28 +17,17 @@ const manifest = {
   models: [
     {
       slug: "gpt-test",
-      context_window: 272_000,
       max_context_window: 872_000,
       supported_reasoning_levels: ["high", "max"],
       service_tiers: [{ id: "priority" }],
     },
-    {
-      slug: "gpt-fallback",
-      context_window: 272_000,
-      supported_reasoning_levels: ["high"],
-    },
+    { slug: "manifest-only" },
   ],
 }
-const manifestLow = {
-  models: [
-    { slug: "gpt-test", context_window: 272_000, max_context_window: 872_000, supported_reasoning_levels: ["low"] },
-    { slug: "gpt-fallback", context_window: 272_000, supported_reasoning_levels: ["low"] },
-  ],
-}
+const manifestLow = { models: [{ slug: "gpt-test", supported_reasoning_levels: ["low"] }] }
 const devData = {
   models: {
     "gpt-test": {
-      release_date: "2026-01-01",
       cost: {
         text: {
           input: { price: 2, overrides: [{ when: { context: { gt: 272_000 } }, price: 4 }] },
@@ -49,27 +35,26 @@ const devData = {
         },
       },
     },
-    "gpt-fallback": { release_date: "2026-01-02" },
     "gpt-image-2": { release_date: "2026-02-01" },
   },
 }
 const manifestPath = (path) => path.startsWith("/models?")
+const credential = async ({ id }) => ({ type: "key", key: `key-${id}` })
 const call = { error: (type, message, data) => ({ type, message, data }) }
 
-async function fixture(t, options = {}) {
-  const accounts = new Map()
+async function fixture(t, resolve = credential) {
+  const accounts = new Map(["a", "b"].map((id) => [id, { type: "credential", id, label: "Sub2API", method: "key" }]))
   const requests = []
-  const aliases = []
   const storage = new Map()
   const handlers = {}
-  const modelTransforms = []
-  let active, transform, send, reloads = 0, reloadPlan
-  const registry = options.registry ?? (() => Response.json({ version: "0.180.1" }))
-  const modelsDev = options.modelsDev ?? (() => Response.json(devData))
+  const reload = t.mock.fn(async () => {})
+  let active = "a"
+  let transform, transformModels, send, cleanup
+  const registry = t.mock.fn(async () => Response.json({ version: "0.180.1" }))
   t.mock.timers.enable({ apis: ["setInterval"] })
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url === "https://registry.npmjs.org/@openai%2Fcodex/latest") return registry()
-    if (url.startsWith("https://models.dev/")) return modelsDev()
+    if (url.startsWith("https://models.dev/")) return Response.json(devData)
     const { promise, resolve } = Promise.withResolvers()
     const request = {
       path: url.slice(gateway.length),
@@ -83,57 +68,55 @@ async function fixture(t, options = {}) {
     requests.push(request)
     return promise
   })
-  const cleanup = await plugin.setup({
+
+  const ctx = {
     options: { baseURL: gateway, refreshMs: 5000 },
     integration: {
       transform: (fn) => fn({ update() {}, method: { update() {} } }),
       get: async () => ({ data: { connections: [...accounts.values()] } }),
-      connection: {
-        active: async () => accounts.get(active),
-        resolve: async ({ id }) => ({ type: "key", key: `key-${id}`, metadata: { accountAlias: `  账号 ${id} ` } }),
-      },
+      connection: { active: async () => accounts.get(active), resolve },
     },
     rpc: {
       register: async (_, value) => {
         Object.assign(handlers, value)
-        return { events: { emit: async (_, alias) => { aliases.push(alias) } } }
+        return { events: { emit: async () => {} } }
       },
     },
-    storage: { get: (key) => storage.get(key), set: (key, value) => storage.set(key, value), remove: (key) => storage.delete(key) },
+    storage: {
+      get: async (key) => storage.has(key) ? JSON.parse(storage.get(key)) : undefined,
+      set: async (key, value) => storage.set(key, JSON.stringify(value)),
+      remove: async (key) => storage.delete(key),
+    },
     provider: {
       transform: (fn) => { transform = fn },
-      reload() {
-        reloads++
-        if (!reloadPlan) return Promise.resolve()
-        const plan = reloadPlan
-        reloadPlan = undefined
-        return plan()
-      },
+      reload,
     },
-    model: { transform: async (fn) => { modelTransforms.push(fn) } },
+    model: { transform: (fn) => { transformModels = fn } },
     event: {
       subscribe: ({ signal } = {}) => new ReadableStream({
         start(controller) {
           send = (event) => controller.enqueue(event)
-          signal?.addEventListener("abort", () => {
-            try { controller.close() } catch {}
-          }, { once: true })
+          signal.addEventListener("abort", () => controller.close(), { once: true })
         },
       }),
     },
-  })
-  t.after(cleanup)
+  }
+
+  // Each setup gets fresh plugin state; only the host's JSON store survives.
+  const restart = async () => {
+    await cleanup?.()
+    cleanup = undefined
+    reload.mock.resetCalls()
+    void plugin.setup(ctx).then((dispose) => { cleanup = dispose })
+    await setImmediate()
+  }
+  t.after(() => cleanup?.())
+  await restart()
   const notify = (id, type = "credential.updated") => send({ type, data: { integrationID: "sub2api", credentialID: id } })
   return {
-    accounts, aliases, notify, storage, requests,
-    reloads: () => reloads,
-    failNextReload() { reloadPlan = () => Promise.reject(new Error("reload failed")) },
-    deferNextReload() {
-      let resolve
-      const promise = new Promise((done) => { resolve = done })
-      reloadPlan = () => promise
-      return { resolve }
-    },
+    accounts, storage, requests, notify, restart, reload, registry,
+    ready: () => !!cleanup,
+    transformModels: (editor) => transformModels(editor),
     reply(match, data, status = 200) {
       const request = requests.find(
         (item) =>
@@ -146,10 +129,6 @@ async function fixture(t, options = {}) {
     },
     async switchTo(id) {
       active = id
-      if (!accounts.has(id)) {
-        accounts.set(id, { type: "credential", id, label: "Sub2API", method: "key" })
-        notify(id)
-      }
       notify(id, "credential.switched")
       await setImmediate()
     },
@@ -157,36 +136,6 @@ async function fixture(t, options = {}) {
       let models
       transform({ add: (provider) => { models = provider.models } })
       return models.find((model) => model.id === id)
-    },
-    applyModelTransforms(prepare, extras = []) {
-      let models
-      transform({
-        add: (provider) => {
-          models = provider.models.map((model) => ({ ...model, limit: { ...model.limit } }))
-        },
-      })
-      const clone = (model) => ({ ...model, limit: { ...model.limit } })
-      const raw = new Map(models.map((model) => [String(model.id), clone(model)]))
-      prepare?.(models, raw)
-      const groups = new Map([["sub2api", models], ["other", extras]])
-      const rawGroups = new Map([["sub2api", raw], ["other", new Map(extras.map((model) => [String(model.id), model]))]])
-      for (const fn of modelTransforms) {
-        fn({
-          list: (providerID) => (providerID ? groups.get(String(providerID)) ?? [] : [...models, ...extras]),
-          provider: {
-            get: (providerID) => {
-              const entries = rawGroups.get(String(providerID))
-              return entries ? { models: entries } : undefined
-            },
-            list: () => [...rawGroups.entries()].map(([id, entries]) => ({ provider: { id }, models: entries })),
-          },
-          update: (providerID, id, update) => {
-            const model = groups.get(String(providerID))?.find((item) => item.id === id)
-            if (model) update(model)
-          },
-        })
-      }
-      return { models, extras }
     },
     images() {
       return handlers.images({}, call)
@@ -197,242 +146,180 @@ async function fixture(t, options = {}) {
   }
 }
 
-test("loads gateway metadata and restores capped context limits", async (t) => {
-  const f = await fixture(t)
-  await f.switchTo("a")
-  f.reply("/models", list)
-  await settle()
-  assert.equal(f.model("gpt-test").limit.context, 872_000)
-  assert.equal(f.model("gpt-fallback").limit.context, 272_000)
-
+async function populate(f, listed = list) {
+  f.reply("/models", listed)
   f.reply(manifestPath, manifest)
   f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
-  await settle()
-  const astra = f.model("gpt-test")
-  assert.equal(astra.limit.context, 872_000)
-  assert.deepEqual(astra.variants.map((variant) => variant.id), ["high", "max"])
-  assert.equal(astra.cost[0].input, 3)
-  assert.equal(astra.cost[1].tier.size, 272_000)
-  assert.equal(astra.cost[1].input, 6)
-  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
-  assert.equal(f.model("gpt-fallback").limit.context, 272_000)
+  await setImmediate()
+  assert.equal(f.ready(), true)
+}
 
-  const foreign = {
-    id: "gpt-test",
-    providerID: "other",
-    limit: { context: 304_000, input: 272_000, output: 32_000 },
-  }
-  const { models, extras } = f.applyModelTransforms((items, raw) => {
-    const rawAstra = raw.get("gpt-test")
-    rawAstra.limit = { ...rawAstra.limit, context: 300_000 }
-    const astra = items.find((model) => model.id === "gpt-test")
-    astra.limit = { ...astra.limit, context: 300_000, input: 272_000 }
+for (const first of ["list", "manifest"]) {
+  test(`cold start publishes one complete catalog when ${first} arrives first`, async (t) => {
+    const f = await fixture(t)
+    const sendList = () => f.reply("/models", list)
+    const sendManifest = () => f.reply(manifestPath, manifest)
+    if (first === "list") sendList()
+    else sendManifest()
+    await setImmediate()
+    assert.equal(f.ready(), false)
+    assert.equal(f.model(), undefined)
+    assert.equal((await f.images()).type, "unavailable")
+    assert.equal(f.reload.mock.callCount(), 0)
 
-    const rawFast = raw.get("gpt-test-fast")
-    rawFast.limit = { ...rawFast.limit, output: 64_000 }
-    const fast = items.find((model) => model.id === "gpt-test-fast")
-    fast.limit = {
-      ...fast.limit,
-      output: 64_000,
-      input: 272_000,
-      context: Math.min(fast.limit.context, 272_000 + 64_000),
-    }
+    if (first === "list") sendManifest()
+    else sendList()
+    await setImmediate()
+    assert.equal(f.ready(), true)
+    assert.ok(f.model())
+    assert.ok(f.model("claude-only"))
+    assert.equal(f.model("manifest-only"), undefined)
+    const fast = f.model("gpt-test-fast")
+    assert.equal(fast.modelID, "gpt-test")
+    assert.equal(fast.settings.serviceTier, "priority")
+    assert.deepEqual(fast.experimental.speed, { base: "gpt-test", id: "fast", faster: true })
+  })
+}
 
-    const fallback = items.find((model) => model.id === "gpt-fallback")
-    fallback.limit = { ...fallback.limit, context: 500_000 }
-  }, [foreign])
-  for (const id of ["gpt-test", "gpt-test-fast"]) {
-    assert.deepEqual(models.find((model) => model.id === id).limit, {
-      context: 872_000,
-      output: 32_000,
-    })
-  }
-  assert.equal(models.find((model) => model.id === "gpt-fallback").limit.context, 500_000)
-  assert.deepEqual(extras[0].limit, { context: 304_000, input: 272_000, output: 32_000 })
+test("a credential event takes over startup and a failed manifest leaves only the list", async (t) => {
+  t.mock.method(console, "error", () => {})
+  const first = Promise.withResolvers()
+  const resolve = t.mock.fn(credential)
+  resolve.mock.mockImplementationOnce(() => first.promise)
+  const f = await fixture(t, resolve)
+  await f.switchTo("a")
+  f.reply("/models", list)
+  await setImmediate()
+  assert.equal(f.ready(), false)
+  f.reply(manifestPath, {}, 503)
+  await setImmediate()
+  assert.equal(f.ready(), true)
+  first.resolve({ type: "key", key: "outdated" })
+  await setImmediate()
+  assert.ok(f.model())
+  assert.equal(f.model("gpt-test-fast"), undefined)
+  assert.equal(f.storage.size, 0)
 })
 
-test("refresh keeps the last good catalog and picks up manifest changes", async (t) => {
+test("loads gateway metadata and restores capped context limits", async (t) => {
+  const f = await fixture(t)
+  await populate(f)
+  const raw = f.model("gpt-test-fast")
+  assert.equal(raw.cost[0].input, 3)
+  const input = raw.cost[1].tier.size
+  const { output } = raw.limit
+  const capped = { ...raw, limit: { input, output, context: input + output } }
+  f.transformModels({
+    provider: { get: () => ({ models: new Map([[raw.id, raw]]) }) },
+    list: () => [capped],
+    update: (_, id, edit) => {
+      assert.equal(id, raw.id)
+      edit(capped)
+    },
+  })
+  assert.deepEqual(capped.limit, { context: 872_000, output })
+})
+
+test("restart restores Fast before network replies and refreshes both sources together", async (t) => {
+  const f = await fixture(t)
+  await populate(f)
+  const fast = f.model("gpt-test-fast")
+  const version = Promise.withResolvers()
+  f.registry.mock.mockImplementationOnce(() => version.promise)
+  await f.restart()
+  assert.equal(f.ready(), true)
+  assert.deepEqual(f.model("gpt-test-fast"), fast)
+
+  version.resolve(Response.json({ version: "0.180.1" }))
+  await setImmediate()
+  f.reply(manifestPath, manifestLow)
+  await setImmediate()
+  assert.deepEqual(f.model("gpt-test-fast"), fast)
+  f.reply("/models", { data: [{ id: "gpt-test" }, { id: "gpt-new" }] })
+  await setImmediate()
+  assert.equal(f.model("gpt-test-fast"), undefined)
+  assert.deepEqual(f.model("gpt-test").variants.map((variant) => variant.id), ["low"])
+  await f.restart()
+  assert.ok(f.model("gpt-new"))
+  assert.equal(f.model("gpt-test-fast"), undefined)
+})
+
+test("an outage cannot republish a rolled-back Fast removal or overwrite the cache", async (t) => {
   const f = await fixture(t)
   t.mock.method(console, "error", () => {})
-  await f.switchTo("a")
+  await populate(f)
+  await f.restart()
   f.reply("/models", list)
-  f.reply(manifestPath, manifest)
   f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
-  await settle()
-  const reloads = f.reloads()
-  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
-
-  t.mock.timers.tick(5000)
   await setImmediate()
-  f.reply("/models", list)
-  f.reply(manifestPath, manifest)
-  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
-  await settle()
-  assert.equal(f.reloads(), reloads)
-  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  f.reload.mock.mockImplementationOnce(async () => { throw new Error("reload failed") })
+  f.reply(manifestPath, manifestLow)
+  await setImmediate()
+  assert.equal(f.reload.mock.callCount(), 2)
+  assert.ok(f.model("gpt-test-fast"))
 
   t.mock.timers.tick(5000)
   await setImmediate()
   f.reply("/models", { error: "unavailable" }, 503)
   f.reply(manifestPath, { error: "unavailable" }, 503)
   f.reply("/sub2api/billing", { error: "unavailable" }, 503)
-  await settle()
-  assert.equal(f.reloads(), reloads)
-  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
-
-  t.mock.timers.tick(5000)
   await setImmediate()
-  f.reply("/models", list)
-  f.reply(manifestPath, manifestLow)
-  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
-  await settle()
-  assert.equal(f.model("gpt-test-fast"), undefined)
-  assert.deepEqual(f.model("gpt-test").variants.map((variant) => variant.id), ["low"])
-})
-
-test("failed provider reload retries on the next publish", async (t) => {
-  const f = await fixture(t)
-  t.mock.method(console, "error", () => {})
-  await f.switchTo("a")
-  f.reply("/models", list)
-  await settle()
-  const reloads = f.reloads()
-  f.failNextReload()
-  f.reply(manifestPath, manifest)
-  await settle()
-  assert.equal(f.model("gpt-test-fast"), undefined)
-  assert.equal(f.reloads(), reloads + 1)
-
-  t.mock.timers.tick(5000)
-  await setImmediate()
-  f.reply("/models", list)
-  f.reply(manifestPath, manifest)
-  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
-  await settle()
+  assert.equal(f.reload.mock.callCount(), 2)
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
-  assert.equal(f.reloads(), reloads + 2)
+  await f.restart()
+  assert.ok(f.model("gpt-test-fast"))
 })
 
-test("account switch clears models while a publish reload is pending", async (t) => {
-  const f = await fixture(t)
-  const pending = f.deferNextReload()
-  await f.switchTo("a")
-  f.reply("/models", list)
-  await settle()
-  assert.equal(f.model().limit.context, 872_000)
-  assert.equal(f.reloads(), 1)
+test("the cache excludes secrets and rejects changed keys and tampered records", async (t) => {
+  let key = "private-key"
+  const f = await fixture(t, async () => ({ type: "key", key }))
+  const google = { id: "gemini-demo", headers: { Authorization: `Bearer ${key}` }, body: "private-body" }
+  await populate(f, { data: [...list.data, google] })
+  assert.equal(f.storage.size, 1)
+  assert.doesNotMatch(JSON.stringify([...f.storage]), /private-key|example\.test|Authorization|private-body/)
+  await f.restart()
+  assert.equal(f.model(google.id).settings.baseURL, "https://example.test/v1beta")
 
-  await f.switchTo("b")
-  await settle()
+  key = "rotated-key"
+  await f.restart()
+  assert.equal(f.ready(), false)
   assert.equal(f.model(), undefined)
-  assert.equal(f.reloads(), 2)
-
-  pending.resolve()
-  await settle()
+  await populate(f)
+  const [[slot, record]] = f.storage
+  f.storage.set(slot, record.replace("gpt-test", "tampered"))
+  await f.restart()
+  assert.equal(f.ready(), false)
   assert.equal(f.model(), undefined)
-  assert.equal(f.reloads(), 2)
+  await populate(f)
 })
 
-test("accounts isolate aliases, image preferences and late responses", async (t) => {
-  const f = await fixture(t)
-  f.storage.set("imageModel", "gpt-image-1")
-  await f.switchTo("a")
-  f.reply("/models", list)
-  await settle()
+test("account switches isolate late responses, image choices and stored catalogs", async (t) => {
+  const f = await fixture(t, async () => ({ type: "key", key: "shared-key" }))
+  await populate(f)
+  const [slotA] = f.storage.keys()
   const aPicker = await f.images()
-  assert.equal(aPicker.current, "gpt-image-1")
-  assert.equal(f.storage.get("imageModel/a"), "gpt-image-1")
+  await f.selectImage("gpt-image-1", aPicker.account)
+  await f.restart()
+  assert.equal((await f.images()).current, "gpt-image-1")
 
+  f.reply("/models", list)
+  const late = f.requests.find((r) => !r.done && manifestPath(r.path))
   await f.switchTo("b")
   assert.equal(f.model(), undefined)
-  assert.deepEqual(await f.images(), {
-    type: "unavailable",
-    message: "No Sub2API image models are available",
-    data: {},
-  })
-  const aborted = f.requests.filter((request) => !request.done && request.signal?.aborted)
-  assert.ok(aborted.length >= 2)
-  for (const request of aborted) {
-    if (request.path === "/sub2api/billing") request.reply({ effective_rate_multiplier: 5 })
-    else request.reply(manifestLow)
-  }
-  f.reply("/models", list)
-  f.reply(manifestPath, manifest)
-  f.reply("/sub2api/billing", { effective_rate_multiplier: 2 })
-  await settle()
-  assert.equal(f.model("gpt-test-fast").cost[0].input, 4)
-  assert.deepEqual(f.model("gpt-test").variants.map((variant) => variant.id), ["high", "max"])
-
+  await populate(f)
+  late.reply(manifestLow)
+  await setImmediate()
+  assert.ok(f.model("gpt-test-fast"))
   const bPicker = await f.images()
   assert.equal(bPicker.current, "gpt-image-2")
-  assert.deepEqual(await f.selectImage("missing", bPicker.account), {
-    type: "unknown",
-    message: 'Unknown Sub2API image model "missing"',
-    data: { model: "missing" },
-  })
-  assert.deepEqual(await f.selectImage("gpt-image-1", aPicker.account), {
-    type: "stale",
-    message: "Image model picker is outdated; open it again",
-    data: {},
-  })
-  assert.deepEqual(await f.selectImage("gpt-image-1", bPicker.account), { model: "gpt-image-1" })
-  assert.equal(f.storage.get("imageModel/b"), "gpt-image-1")
-  assert.deepEqual(f.aliases.map((value) => value.label), ["账号 a", "账号 b"])
+  assert.equal((await f.selectImage("gpt-image-1", aPicker.account)).type, "stale")
 
-  f.accounts.get("a").label = "Sub2API 3"
-  f.notify("a")
-  await settle()
-  assert.equal(f.aliases.length, 2)
-
+  assert.ok(f.storage.has(slotA))
   f.accounts.delete("a")
   f.notify("a")
-  await settle()
-  assert.deepEqual([...f.storage.entries()], [["imageModel/b", "gpt-image-1"]])
-})
-
-test("manifest waits for registry lookup while a missing billing endpoint is ignored", async (t) => {
-  const registry = Promise.withResolvers()
-  const f = await fixture(t, { registry: () => registry.promise })
-  const errors = t.mock.method(console, "error", () => {})
-  await f.switchTo("a")
-  f.reply("/models", list)
-  f.reply("/sub2api/billing", { error: "missing" }, 404)
-  await settle()
-  assert.equal(f.model().cost[0].input, 2)
-  assert.equal(f.requests.some((request) => manifestPath(request.path)), false)
-
-  registry.resolve(Response.json({ version: "0.180.1" }))
-  await settle()
-  f.reply(manifestPath, manifest)
-  await settle()
-  assert.equal(
-    f.requests.some((request) => request.path === "/models?format=codex&client_version=0.180.1" && !request.signal?.aborted),
-    true,
-  )
-  assert.equal(f.model("gpt-test-fast").cost[0].input, 2)
-  assert.equal(errors.mock.callCount(), 0)
-})
-
-test("slow metadata merges across refresh ticks without blocking models", async (t) => {
-  const metadata = Promise.withResolvers()
-  const f = await fixture(t, { modelsDev: () => metadata.promise })
-  await f.switchTo("a")
-  f.reply("/models", list)
-  f.reply(manifestPath, manifest)
-  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
-  await settle()
-  assert.equal(f.model("gpt-test").limit.context, 872_000)
-  assert.deepEqual(f.model("gpt-test").cost, [])
-
-  const reloads = f.reloads()
-  t.mock.timers.tick(5000)
   await setImmediate()
-  f.reply("/models", list)
-  f.reply(manifestPath, manifest)
-  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
-  metadata.resolve(Response.json(devData))
-  await settle()
-  assert.equal(f.model("gpt-test").cost[0].input, 3)
-  assert.equal(f.model("gpt-test").cost[1].tier.size, 272_000)
-  assert.ok(f.reloads() > reloads)
+  assert.equal(f.storage.has(slotA), false)
+  assert.equal(f.storage.has(aPicker.account), false)
+  await f.restart()
+  assert.ok(f.model("gpt-test-fast"))
 })

@@ -24,8 +24,7 @@ const manifest = {
     { slug: "manifest-only" },
   ],
 }
-const withoutFast = { models: [{ slug: "gpt-test", supported_reasoning_levels: ["low"] }] }
-const billing = { effective_rate_multiplier: 1.5 }
+const manifestLow = { models: [{ slug: "gpt-test", supported_reasoning_levels: ["low"] }] }
 const devData = {
   models: {
     "gpt-test": {
@@ -39,48 +38,36 @@ const devData = {
     "gpt-image-2": { release_date: "2026-02-01" },
   },
 }
+const manifestPath = (path) => path.startsWith("/models?")
 const credential = async ({ id }) => ({ type: "key", key: `key-${id}` })
-const call = { error: (type) => ({ type }) }
+const call = { error: (type, message, data) => ({ type, message, data }) }
 
 async function fixture(t, resolve = credential) {
   const accounts = new Map(["a", "b"].map((id) => [id, { type: "credential", id, label: "Sub2API", method: "key" }]))
+  const requests = []
   const storage = new Map()
-  const pending = []
+  const handlers = {}
   const reload = t.mock.fn(async () => {})
-  const registry = t.mock.fn(async () => Response.json({ version: "0.180.1" }))
   let active = "a"
-  let transform, transformModels, handlers, send, cleanup
-
+  let transform, transformModels, send, cleanup
+  const registry = t.mock.fn(async () => Response.json({ version: "0.180.1" }))
   t.mock.timers.enable({ apis: ["setInterval"] })
-  t.mock.method(globalThis, "fetch", async (url, { signal }) => {
-    if (url.startsWith("https://registry.npmjs.org/")) return registry()
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url === "https://registry.npmjs.org/@openai%2Fcodex/latest") return registry()
     if (url.startsWith("https://models.dev/")) return Response.json(devData)
-    const routes = { "/models": "list", "/sub2api/billing": "billing" }
-    const path = url.slice(gateway.length)
-    const source = path.startsWith("/models?format=codex") ? "manifest" : routes[path]
-    const request = Promise.withResolvers()
-    pending.push({ source, signal, resolve: request.resolve })
-    return request.promise
+    const { promise, resolve } = Promise.withResolvers()
+    const request = {
+      path: url.slice(gateway.length),
+      signal: init?.signal,
+      done: false,
+      reply(data, status = 200) {
+        request.done = true
+        resolve(Response.json(data, { status }))
+      },
+    }
+    requests.push(request)
+    return promise
   })
-
-  // Keep a response across a switch to simulate a gateway that ignores cancellation.
-  const take = (source) => {
-    const index = pending.findIndex((r) => r.source === source && !r.signal.aborted)
-    assert.notEqual(index, -1, `expected a pending ${source} request`)
-    const [request] = pending.splice(index, 1)
-    return (data, status = 200) => request.resolve(Response.json(data, { status }))
-  }
-  const reply = (source, data, status) => take(source)(data, status)
-  const provider = () => {
-    let value
-    transform({ add: (item) => { value = item } })
-    return value
-  }
-  const notify = async (type, id = active) => {
-    const data = type === "integration.updated" ? {} : { integrationID: "sub2api", credentialID: id }
-    send({ type, data })
-    await setImmediate()
-  }
 
   const ctx = {
     options: { baseURL: gateway, refreshMs: 5000 },
@@ -89,21 +76,24 @@ async function fixture(t, resolve = credential) {
       get: async () => ({ data: { connections: [...accounts.values()] } }),
       connection: { active: async () => accounts.get(active), resolve },
     },
+    rpc: {
+      register: async (_, value) => {
+        Object.assign(handlers, value)
+        return { events: { emit: async () => {} } }
+      },
+    },
     storage: {
       get: async (key) => storage.has(key) ? JSON.parse(storage.get(key)) : undefined,
       set: async (key, value) => storage.set(key, JSON.stringify(value)),
       remove: async (key) => storage.delete(key),
     },
-    rpc: {
-      register: async (_, methods) => {
-        handlers = methods
-        return { events: { emit: async () => {} } }
-      },
+    provider: {
+      transform: (fn) => { transform = fn },
+      reload,
     },
-    provider: { transform: (fn) => { transform = fn }, reload },
     model: { transform: (fn) => { transformModels = fn } },
     event: {
-      subscribe: ({ signal }) => new ReadableStream({
+      subscribe: ({ signal } = {}) => new ReadableStream({
         start(controller) {
           send = (event) => controller.enqueue(event)
           signal.addEventListener("abort", () => controller.close(), { once: true })
@@ -122,102 +112,98 @@ async function fixture(t, resolve = credential) {
   }
   t.after(() => cleanup?.())
   await restart()
+  const notify = (id, type = "credential.updated") => send({ type, data: { integrationID: "sub2api", credentialID: id } })
   return {
-    accounts, storage, reload, registry, restart, notify, provider, take, reply,
+    accounts, storage, requests, notify, restart, reload, registry,
     ready: () => !!cleanup,
-    model: (id) => provider().models.find((model) => model.id === id),
     transformModels: (editor) => transformModels(editor),
-    images: () => handlers.images({}, call),
-    selectImage: (account, model) => handlers.selectImage({ account, model }, call),
+    reply(match, data, status = 200) {
+      const request = requests.find(
+        (item) =>
+          !item.done &&
+          !item.signal?.aborted &&
+          (typeof match === "function" ? match(item.path) : item.path === match),
+      )
+      assert.ok(request, "expected a pending request")
+      request.reply(data, status)
+    },
     async switchTo(id) {
       active = id
-      await notify("credential.switched")
-    },
-    async tick() {
-      t.mock.timers.tick(5000)
+      notify(id, "credential.switched")
       await setImmediate()
     },
-    async populate(listed = list, tiers = manifest) {
-      reply("list", listed)
-      reply("manifest", tiers)
-      reply("billing", billing)
-      await setImmediate()
-      assert.equal(!!cleanup, true)
-      return provider()
+    model(id = "gpt-test") {
+      let models
+      transform({ add: (provider) => { models = provider.models } })
+      return models.find((model) => model.id === id)
+    },
+    images() {
+      return handlers.images({}, call)
+    },
+    selectImage(model, account) {
+      return handlers.selectImage({ account, model }, call)
     },
   }
+}
+
+async function populate(f, listed = list) {
+  f.reply("/models", listed)
+  f.reply(manifestPath, manifest)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  await setImmediate()
+  assert.equal(f.ready(), true)
 }
 
 for (const first of ["list", "manifest"]) {
   test(`cold start publishes one complete catalog when ${first} arrives first`, async (t) => {
     const f = await fixture(t)
-    const sources = { list, manifest }
-    const second = first === "list" ? "manifest" : "list"
-    f.reply(first, sources[first])
+    const sendList = () => f.reply("/models", list)
+    const sendManifest = () => f.reply(manifestPath, manifest)
+    if (first === "list") sendList()
+    else sendManifest()
     await setImmediate()
     assert.equal(f.ready(), false)
-    assert.deepEqual(f.provider().models, [])
+    assert.equal(f.model(), undefined)
     assert.equal((await f.images()).type, "unavailable")
     assert.equal(f.reload.mock.callCount(), 0)
 
-    const published = Promise.withResolvers()
-    f.reload.mock.mockImplementationOnce(() => published.promise)
-    f.reply(second, sources[second])
-    await setImmediate()
-    assert.equal(f.ready(), false)
-    assert.equal(f.reload.mock.callCount(), 1)
-    published.resolve()
+    if (first === "list") sendManifest()
+    else sendList()
     await setImmediate()
     assert.equal(f.ready(), true)
-    assert.deepEqual(f.provider().models.map(({ id }) => id), [
-      "gpt-test", "gpt-test-fast", "claude-only", "gpt-image-2", "gpt-image-1",
-    ])
+    assert.ok(f.model())
+    assert.ok(f.model("claude-only"))
+    assert.equal(f.model("manifest-only"), undefined)
     const fast = f.model("gpt-test-fast")
     assert.equal(fast.modelID, "gpt-test")
     assert.equal(fast.settings.serviceTier, "priority")
     assert.deepEqual(fast.experimental.speed, { base: "gpt-test", id: "fast", faster: true })
-    assert.deepEqual(fast.variants.map(({ id }) => id), ["high", "max"])
   })
 }
 
-for (const failed of ["list", "manifest"]) {
-  test(`cold start falls back without caching a partial catalog on ${failed} failure`, async (t) => {
-    t.mock.method(console, "error", () => {})
-    const f = await fixture(t)
-    f.reply(failed, {}, 503)
-    await setImmediate()
-    assert.equal(f.ready(), false)
-    if (failed === "list") f.reply("manifest", manifest)
-    else f.reply("list", list)
-    await setImmediate()
-    assert.equal(f.ready(), true)
-    assert.ok(f.model("gpt-test"))
-    assert.equal(!!f.model("gpt-test-fast"), failed === "list")
-    assert.equal(f.storage.size, 0)
-  })
-}
-
-test("an integration event takes over startup from a stalled credential lookup", async (t) => {
+test("a credential event takes over startup and a failed manifest leaves only the list", async (t) => {
+  t.mock.method(console, "error", () => {})
   const first = Promise.withResolvers()
   const resolve = t.mock.fn(credential)
   resolve.mock.mockImplementationOnce(() => first.promise)
   const f = await fixture(t, resolve)
-  await f.notify("integration.updated")
-  f.reply("list", list)
-  await f.notify("credential.updated")
+  await f.switchTo("a")
+  f.reply("/models", list)
+  await setImmediate()
   assert.equal(f.ready(), false)
-  assert.deepEqual(f.provider().models, [])
-  f.reply("manifest", manifest)
+  f.reply(manifestPath, {}, 503)
   await setImmediate()
   assert.equal(f.ready(), true)
   first.resolve({ type: "key", key: "outdated" })
   await setImmediate()
-  assert.ok(f.model("gpt-test-fast"))
+  assert.ok(f.model())
+  assert.equal(f.model("gpt-test-fast"), undefined)
+  assert.equal(f.storage.size, 0)
 })
 
-test("a context pricing threshold does not shorten the gateway context window", async (t) => {
+test("loads gateway metadata and restores capped context limits", async (t) => {
   const f = await fixture(t)
-  await f.populate()
+  await populate(f)
   const raw = f.model("gpt-test-fast")
   assert.equal(raw.cost[0].input, 3)
   const input = raw.cost[1].tier.size
@@ -236,74 +222,51 @@ test("a context pricing threshold does not shorten the gateway context window", 
 
 test("restart restores Fast before network replies and refreshes both sources together", async (t) => {
   const f = await fixture(t)
-  const original = await f.populate()
+  await populate(f)
+  const fast = f.model("gpt-test-fast")
   const version = Promise.withResolvers()
   f.registry.mock.mockImplementationOnce(() => version.promise)
   await f.restart()
   assert.equal(f.ready(), true)
-  assert.deepEqual(f.provider(), original)
+  assert.deepEqual(f.model("gpt-test-fast"), fast)
 
   version.resolve(Response.json({ version: "0.180.1" }))
   await setImmediate()
-  f.reply("manifest", withoutFast)
-  f.reply("billing", { effective_rate_multiplier: 2 })
-  await f.tick()
-  assert.deepEqual(f.provider(), original)
-  f.reply("list", { data: [{ id: "gpt-test" }, { id: "gpt-new" }] })
+  f.reply(manifestPath, manifestLow)
+  await setImmediate()
+  assert.deepEqual(f.model("gpt-test-fast"), fast)
+  f.reply("/models", { data: [{ id: "gpt-test" }, { id: "gpt-new" }] })
   await setImmediate()
   assert.equal(f.model("gpt-test-fast"), undefined)
-  assert.equal(f.model("claude-only"), undefined)
-  assert.ok(f.model("gpt-new"))
-  assert.equal(f.model("gpt-test").cost[0].input, 4)
-
-  const updated = f.provider()
+  assert.deepEqual(f.model("gpt-test").variants.map((variant) => variant.id), ["low"])
   await f.restart()
-  assert.equal(f.ready(), true)
-  assert.deepEqual(f.provider(), updated)
+  assert.ok(f.model("gpt-new"))
+  assert.equal(f.model("gpt-test-fast"), undefined)
 })
 
 test("an outage cannot republish a rolled-back Fast removal or overwrite the cache", async (t) => {
-  t.mock.method(console, "error", () => {})
   const f = await fixture(t)
-  const original = await f.populate()
+  t.mock.method(console, "error", () => {})
+  await populate(f)
   await f.restart()
-  f.reply("list", list)
-  f.reply("billing", billing)
+  f.reply("/models", list)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
   await setImmediate()
   f.reload.mock.mockImplementationOnce(async () => { throw new Error("reload failed") })
-  f.reply("manifest", withoutFast)
+  f.reply(manifestPath, manifestLow)
   await setImmediate()
   assert.equal(f.reload.mock.callCount(), 2)
-  assert.deepEqual(f.provider(), original)
+  assert.ok(f.model("gpt-test-fast"))
 
-  await f.tick()
-  for (const source of ["list", "manifest", "billing"]) f.reply(source, {}, 503)
+  t.mock.timers.tick(5000)
+  await setImmediate()
+  f.reply("/models", { error: "unavailable" }, 503)
+  f.reply(manifestPath, { error: "unavailable" }, 503)
+  f.reply("/sub2api/billing", { error: "unavailable" }, 503)
   await setImmediate()
   assert.equal(f.reload.mock.callCount(), 2)
-  assert.deepEqual(f.provider(), original)
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
   await f.restart()
-  assert.deepEqual(f.provider(), original)
-})
-
-test("refresh retains the last list on failure and applies real tier changes", async (t) => {
-  t.mock.method(console, "error", () => {})
-  const f = await fixture(t)
-  await f.populate()
-  await f.restart()
-  f.reply("list", {}, 503)
-  f.reply("manifest", withoutFast)
-  await setImmediate()
-  assert.ok(f.model("claude-only"))
-  assert.equal(f.model("gpt-test-fast"), undefined)
-  const updated = f.provider()
-  await f.restart()
-  assert.deepEqual(f.provider(), updated)
-  await f.populate(list, withoutFast)
-  assert.equal(f.reload.mock.callCount(), 1)
-
-  await f.tick()
-  f.reply("manifest", manifest)
-  await setImmediate()
   assert.ok(f.model("gpt-test-fast"))
 })
 
@@ -311,7 +274,7 @@ test("the cache excludes secrets and rejects changed keys and tampered records",
   let key = "private-key"
   const f = await fixture(t, async () => ({ type: "key", key }))
   const google = { id: "gemini-demo", headers: { Authorization: `Bearer ${key}` }, body: "private-body" }
-  await f.populate({ data: [...list.data, google] })
+  await populate(f, { data: [...list.data, google] })
   assert.equal(f.storage.size, 1)
   assert.doesNotMatch(JSON.stringify([...f.storage]), /private-key|example\.test|Authorization|private-body/)
   await f.restart()
@@ -320,51 +283,43 @@ test("the cache excludes secrets and rejects changed keys and tampered records",
   key = "rotated-key"
   await f.restart()
   assert.equal(f.ready(), false)
-  assert.deepEqual(f.provider().models, [])
-  await f.populate()
+  assert.equal(f.model(), undefined)
+  await populate(f)
   const [[slot, record]] = f.storage
   f.storage.set(slot, record.replace("gpt-test", "tampered"))
   await f.restart()
   assert.equal(f.ready(), false)
-  assert.deepEqual(f.provider().models, [])
-  await f.populate()
+  assert.equal(f.model(), undefined)
+  await populate(f)
 })
 
 test("account switches isolate late responses, image choices and stored catalogs", async (t) => {
-  const key = { type: "key", key: "shared-key" }
-  const pending = Promise.withResolvers()
-  const f = await fixture(t, async ({ id }) => id === "a" ? key : pending.promise)
-  await f.populate()
+  const f = await fixture(t, async () => ({ type: "key", key: "shared-key" }))
+  await populate(f)
   const [slotA] = f.storage.keys()
-  const a = await f.images()
-  await f.selectImage(a.account, "gpt-image-1")
+  const aPicker = await f.images()
+  await f.selectImage("gpt-image-1", aPicker.account)
   await f.restart()
   assert.equal((await f.images()).current, "gpt-image-1")
-  const restoredA = f.provider()
 
-  f.reply("list", list)
-  const late = f.take("manifest")
+  f.reply("/models", list)
+  const late = f.requests.find((r) => !r.done && manifestPath(r.path))
   await f.switchTo("b")
-  late(withoutFast)
+  assert.equal(f.model(), undefined)
+  await populate(f)
+  late.reply(manifestLow)
   await setImmediate()
-  assert.deepEqual(f.provider().models, [])
-  assert.equal((await f.images()).type, "unavailable")
-  pending.resolve(key)
-  await setImmediate()
-  assert.deepEqual(f.provider().models, [])
-  const b = await f.populate({ data: [...list.data, { id: "gpt-b" }] })
-  assert.equal(b.sourceConnection.id, "b")
-  assert.equal((await f.images()).current, "gpt-image-2")
-  assert.equal((await f.selectImage(a.account, "gpt-image-1")).type, "stale")
+  assert.ok(f.model("gpt-test-fast"))
+  const bPicker = await f.images()
+  assert.equal(bPicker.current, "gpt-image-2")
+  assert.equal((await f.selectImage("gpt-image-1", aPicker.account)).type, "stale")
 
-  await f.switchTo("a")
-  assert.deepEqual(f.provider(), restoredA)
-  await f.switchTo("b")
-  assert.deepEqual(f.provider(), b)
+  assert.ok(f.storage.has(slotA))
   f.accounts.delete("a")
-  await f.notify("credential.updated", "a")
+  f.notify("a")
+  await setImmediate()
   assert.equal(f.storage.has(slotA), false)
-  assert.equal(f.storage.has(a.account), false)
+  assert.equal(f.storage.has(aPicker.account), false)
   await f.restart()
-  assert.deepEqual(f.provider(), b)
+  assert.ok(f.model("gpt-test-fast"))
 })

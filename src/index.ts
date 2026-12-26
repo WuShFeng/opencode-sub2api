@@ -666,17 +666,16 @@ export default Plugin.define({
     })
     const updateAccount = await accountUpdates(ctx, integrationID, (alias) => rpc.events.emit("alias", alias))
 
-    const activeCredential = async () => {
-      const connection = await ctx.integration.connection.active(integrationID)
-      const credential = connection && await ctx.integration.connection.resolve(connection).catch((error) => {
+    const resolveCredential = async (active: NonNullable<ActiveConnection>) => {
+      const credential = await ctx.integration.connection.resolve(active).catch((error) => {
         console.error(`[${PLUGIN_ID}] failed to resolve credential:`, error)
       })
       if (credential?.type === "key") {
         const baseURL = parseBaseURL(credential.metadata?.baseURL) ?? fallbackBaseURL
-        return { connection, apiKey: credential.key, baseURL }
+        return { apiKey: credential.key, baseURL }
       }
       const apiKey = credential?.type === "oauth" ? credential.access : undefined
-      return { connection, apiKey, baseURL: fallbackBaseURL }
+      return { apiKey, baseURL: fallbackBaseURL }
     }
 
     // Slow requests can span refresh ticks, but never account switches.
@@ -711,9 +710,10 @@ export default Plugin.define({
       }
       let publishQueue: Promise<void> = Promise.resolve()
       let publishScheduled = false
+      let firstRound: "loading" | "publishing" | undefined
 
       const publish = async () => {
-        if (signal.aborted) return
+        if (signal.aborted || firstRound === "loading") return
         const listed = state.listed ?? new Map<string, RemoteModel>()
         if (!listed.size && !state.manifest.size) return
         const models = buildModels(baseURL, listed, state.manifest, state.rate, catalog)
@@ -759,7 +759,7 @@ export default Plugin.define({
           const value = await fetchData()
           if (signal.aborted) return
           apply(value)
-          await schedulePublish()
+          if (firstRound !== "loading") await schedulePublish()
         } catch (error) {
           if (!signal.aborted) console.error(`[${PLUGIN_ID}] ${key} unavailable:`, error)
         } finally {
@@ -796,56 +796,93 @@ export default Plugin.define({
         return models
       }
 
-      const start = () => {
-        if (pending.has("/models")) return Promise.resolve()
+      const storeModels = (source: "listed" | "manifest") => (models?: Map<string, RemoteModel>) => {
+        if (!models) return
+        // Start metadata lookups from the first response without exposing a partial catalog.
+        if (!state.listed?.size && !state.manifest.size) {
+          for (const [id, model] of models) {
+            for (const key of modelDevProviderIDs(id, model.owned_by)) catalog(key)
+          }
+        }
+        state[source] = models
+      }
+
+      const start = async () => {
+        if (firstRound || pending.has("/models")) return
+        if (!lastSignature) {
+          // Only carry inventory across refreshes after a successful publish.
+          firstRound = "loading"
+          state.listed = undefined
+          state.manifest.clear()
+        }
         requestedCatalogs.clear()
-        const list = request("/models", loadList, (models) => {
-          if (models) state.listed = models
-        })
-        void request("/models?format=codex", loadManifest, (models) => {
-          state.manifest = models
-        })
+        const list = request("/models", loadList, storeModels("listed"))
+        const manifest = request("/models?format=codex", loadManifest, storeModels("manifest"))
         void request("/sub2api/billing", () => get("/sub2api/billing", timeoutSignal()), (value) => {
           state.rate = priceNumber(recordValue(value)?.effective_rate_multiplier)
         })
-        return list
+        // Until a catalog is published, keep ticks out of this pair and its reload.
+        // Later refreshes can publish either source as soon as it arrives.
+        if (!firstRound) return
+        await Promise.all([list, manifest])
+        if (signal.aborted) return
+        firstRound = "publishing"
+        await schedulePublish()
+        firstRound = undefined
       }
-      return { apiKey, start, cancel: () => controller.abort() }
+      return { apiKey, ready: start(), start, cancel: () => controller.abort() }
     }
 
     let current: ReturnType<typeof discovery> | undefined
     let revision = 0
+    let startup: PromiseWithResolvers<number> | undefined = Promise.withResolvers()
     let warnedMissingBaseURL = false
+
+    const clearDiscovery = async () => {
+      current?.cancel()
+      current = undefined
+      const hadModels = !!lastSignature || chat.length > 0 || images.length > 0
+      chat = []
+      images = []
+      preferredImageModel = undefined
+      connection = undefined
+      providerURL = fallbackBaseURL
+      lastSignature = ""
+      if (!hadModels) return
+      try {
+        await ctx.provider.reload()
+      } catch (error) {
+        if (!disposed) console.error(`[${PLUGIN_ID}] failed to clear models:`, error)
+      }
+    }
 
     const refresh = async (periodic = false): Promise<void> => {
       if (disposed) return
       const check = ++revision
+      const isCurrent = () => !disposed && check === revision
       try {
-        const { connection: active, apiKey, baseURL } = await activeCredential()
-        if (disposed || check !== revision) return
-        if (
-          active && connection && current &&
-          preferenceKey(active) === preferenceKey(connection) &&
-          baseURL === providerURL && apiKey === current.apiKey
-        ) {
+        const active = await ctx.integration.connection.active(integrationID)
+        if (!isCurrent()) return
+        // Revoke the old account before waiting for the new credential.
+        if (connection && (!active || preferenceKey(active) !== preferenceKey(connection))) {
+          await clearDiscovery()
+          if (!isCurrent()) return
+        }
+        if (!active) return
+        const { apiKey, baseURL } = await resolveCredential(active)
+        if (!isCurrent()) return
+        if (current && baseURL === providerURL && apiKey === current.apiKey) {
           connection = active
-          if (periodic) await current.start()
+          if (periodic) void current.start()
           return
         }
 
-        current?.cancel()
-        current = undefined
-        const hadModels = !!lastSignature || chat.length > 0 || images.length > 0
-        chat = []
-        images = []
-        preferredImageModel = undefined
-        connection = undefined
-        providerURL = fallbackBaseURL
-        lastSignature = ""
-        if (hadModels) await ctx.provider.reload()
-        if (disposed || check !== revision) return
-        if (!active || !apiKey || !baseURL) {
-          if (active && apiKey && !baseURL && !warnedMissingBaseURL) {
+        if (current) {
+          await clearDiscovery()
+          if (!isCurrent()) return
+        }
+        if (!apiKey || !baseURL) {
+          if (apiKey && !baseURL && !warnedMissingBaseURL) {
             warnedMissingBaseURL = true
             console.error(
               `[${PLUGIN_ID}] missing base URL: connect again through /connect or set ${BASE_URL_ENV}`,
@@ -854,16 +891,20 @@ export default Plugin.define({
           return
         }
         warnedMissingBaseURL = false
-        const isCurrent = () => !disposed && check === revision
         const preferred = await loadPreference(preferenceKey(active), isCurrent)
         if (!isCurrent()) return
         preferredImageModel = preferred
         connection = active
         providerURL = baseURL
         current = discovery(apiKey, baseURL)
-        await current.start()
       } catch (error) {
         if (!disposed) console.error(`[${PLUGIN_ID}] failed to refresh models:`, error)
+      } finally {
+        // A newer event can take over even if an old lookup or reload never settles.
+        if (startup && isCurrent()) {
+          await current?.ready
+          if (isCurrent()) startup.resolve(check)
+        }
       }
     }
 
@@ -887,7 +928,10 @@ export default Plugin.define({
       }
     })()
 
-    await refresh()
+    void refresh()
+    // An event may also arrive between resolving readiness and resuming setup.
+    while (await startup.promise !== revision) startup = Promise.withResolvers()
+    startup = undefined
     const timer = setInterval(() => void refresh(true), refreshMs)
     return () => {
       disposed = true

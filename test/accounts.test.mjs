@@ -55,42 +55,51 @@ const devData = {
 }
 const manifestPath = (path) => path.startsWith("/models?")
 const call = { error: (type, message, data) => ({ type, message, data }) }
+const account = (id) => ({ type: "credential", id, label: "Sub2API", method: "key" })
+const credential = async ({ id }) => ({ type: "key", key: `key-${id}`, metadata: { accountAlias: `  账号 ${id} ` } })
 
 async function fixture(t, options = {}) {
   const accounts = new Map()
+  let active = options.active
+  if (active) accounts.set(active, account(active))
+  const getActive = t.mock.fn(async () => accounts.get(active))
   const requests = []
   const aliases = []
-  const storage = new Map()
+  const storage = new Map(options.storage)
   const handlers = {}
   const modelTransforms = []
-  let active, transform, send, reloads = 0, reloadPlan
+  let transform, send, cleanup, reloads = 0, reloadPlan
   const registry = options.registry ?? (() => Response.json({ version: "0.180.1" }))
   const modelsDev = options.modelsDev ?? (() => Response.json(devData))
   t.mock.timers.enable({ apis: ["setInterval"] })
   t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url === "https://registry.npmjs.org/@openai%2Fcodex/latest") return registry()
     if (url.startsWith("https://models.dev/")) return modelsDev()
-    const { promise, resolve } = Promise.withResolvers()
+    const { promise, resolve, reject } = Promise.withResolvers()
+    const { pathname, search } = new URL(url)
     const request = {
-      path: url.slice(gateway.length),
+      url,
+      path: pathname.slice("/v1".length) + search,
+      authorization: init.headers.Authorization,
       signal: init?.signal,
       done: false,
       reply(data, status = 200) {
         request.done = true
+        if (data instanceof Error) return reject(data)
         resolve(Response.json(data, { status }))
       },
     }
     requests.push(request)
     return promise
   })
-  const cleanup = await plugin.setup({
-    options: { baseURL: gateway, refreshMs: 5000 },
+  const setup = plugin.setup({
+    options: { baseURL: options.baseURL ?? gateway, refreshMs: 5000 },
     integration: {
       transform: (fn) => fn({ update() {}, method: { update() {} } }),
       get: async () => ({ data: { connections: [...accounts.values()] } }),
       connection: {
-        active: async () => accounts.get(active),
-        resolve: async ({ id }) => ({ type: "key", key: `key-${id}`, metadata: { accountAlias: `  账号 ${id} ` } }),
+        active: getActive,
+        resolve: options.resolve ?? credential,
       },
     },
     rpc: {
@@ -121,11 +130,26 @@ async function fixture(t, options = {}) {
         },
       }),
     },
+  }).then((dispose) => { cleanup = dispose })
+  const dispose = () => {
+    cleanup?.()
+    cleanup = undefined
+  }
+  t.after(dispose)
+  if (active) await setImmediate()
+  else await setup
+  const notify = (id, type = "credential.updated") => send({
+    type,
+    data: type === "integration.updated" ? {} : { integrationID: "sub2api", credentialID: id },
   })
-  t.after(cleanup)
-  const notify = (id, type = "credential.updated") => send({ type, data: { integrationID: "sub2api", credentialID: id } })
+  const provider = () => {
+    let value
+    transform({ add: (item) => { value = item } })
+    return value
+  }
   return {
-    accounts, aliases, notify, storage, requests,
+    accounts, aliases, getActive, notify, storage, requests, provider, dispose,
+    ready: () => !!cleanup,
     reloads: () => reloads,
     failNextReload() { reloadPlan = () => Promise.reject(new Error("reload failed")) },
     deferNextReload() {
@@ -146,26 +170,19 @@ async function fixture(t, options = {}) {
     },
     async switchTo(id) {
       active = id
-      if (!accounts.has(id)) {
-        accounts.set(id, { type: "credential", id, label: "Sub2API", method: "key" })
+      if (id && !accounts.has(id)) {
+        accounts.set(id, account(id))
         notify(id)
       }
       notify(id, "credential.switched")
       await setImmediate()
     },
     model(id = "gpt-test") {
-      let models
-      transform({ add: (provider) => { models = provider.models } })
-      return models.find((model) => model.id === id)
+      return provider().models.find((model) => model.id === id)
     },
     applyModelTransforms(prepare, extras = []) {
-      let models
-      transform({
-        add: (provider) => {
-          models = provider.models.map((model) => ({ ...model, limit: { ...model.limit } }))
-        },
-      })
       const clone = (model) => ({ ...model, limit: { ...model.limit } })
+      const models = provider().models.map(clone)
       const raw = new Map(models.map((model) => [String(model.id), clone(model)]))
       prepare?.(models, raw)
       const groups = new Map([["sub2api", models], ["other", extras]])
@@ -197,13 +214,379 @@ async function fixture(t, options = {}) {
   }
 }
 
+async function assertEmptyCatalog(f, reloads = 0) {
+  assert.equal(f.provider().models.length, 0)
+  assert.equal(f.applyModelTransforms().models.length, 0)
+  assert.equal((await f.images()).type, "unavailable")
+  assert.equal((await f.selectImage("gpt-image-1", "imageModel/a")).type, "unavailable")
+  assert.equal(f.reloads(), reloads)
+}
+
+test("list-first startup waits for the Codex version, manifest and merged reload, but not metadata", async (t) => {
+  const registry = Promise.withResolvers()
+  const metadata = Promise.withResolvers()
+  const modelsDev = t.mock.fn(() => metadata.promise)
+  const f = await fixture(t, { active: "a", registry: () => registry.promise, modelsDev })
+  f.reply("/models", list)
+  await settle()
+  await assertEmptyCatalog(f)
+  assert.equal(f.ready(), false)
+  assert.equal(f.requests.length, 2)
+
+  registry.resolve(Response.json({ version: "0.180.1" }))
+  await settle()
+  assert.equal(f.ready(), false)
+  await assertEmptyCatalog(f)
+  const pending = f.deferNextReload()
+  f.reply("/models?format=codex&client_version=0.180.1", manifest)
+  await settle()
+  assert.equal(f.reloads(), 1)
+  assert.ok(f.model("gpt-test-fast"))
+  assert.equal(f.ready(), false)
+  pending.resolve()
+  await settle()
+  assert.equal(f.ready(), true)
+  assert.equal(f.reloads(), 1)
+  assert.equal(modelsDev.mock.callCount(), 1)
+  assert.deepEqual(f.provider().sourceConnection, account("a"))
+  const fast = f.model("gpt-test-fast")
+  assert.equal(fast.modelID, "gpt-test")
+  assert.deepEqual(fast.settings, { serviceTier: "priority" })
+  assert.deepEqual(fast.experimental.speed, { base: "gpt-test", id: "fast", faster: true })
+  assert.deepEqual(fast.variants.map((variant) => variant.id), ["high", "max"])
+  assert.equal(fast.limit.context, 872_000)
+  assert.deepEqual(fast.cost, [])
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  metadata.resolve(Response.json(devData))
+  await settle()
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+})
+
+test("manifest-first startup publishes the list scope, Fast and early pricing together", async (t) => {
+  const f = await fixture(t, { active: "a" })
+  f.reply(manifestPath, manifest)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  await settle()
+  await assertEmptyCatalog(f)
+  assert.equal(f.ready(), false)
+  const pending = f.deferNextReload()
+  f.reply("/models", { data: [{ id: "gpt-test" }, { id: "claude-only" }, { id: "gpt-image-1" }] })
+  await settle()
+  assert.equal(f.ready(), false)
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  pending.resolve()
+  await settle()
+  assert.equal(f.ready(), true)
+  assert.equal(f.reloads(), 1)
+  assert.equal(f.requests.length, 3)
+  assert.deepEqual(f.provider().models.map((model) => model.id), ["gpt-test", "gpt-test-fast", "claude-only", "gpt-image-1"])
+  assert.equal((await f.images()).current, "gpt-image-1")
+})
+
+test("startup respects explicit fast tiers and real model IDs", async (t) => {
+  const f = await fixture(t, { active: "a" })
+  f.reply(manifestPath, { models: [
+    manifest.models[0],
+    { slug: "gpt-other", service_tiers: [{ id: "priority" }, { id: "fast" }] },
+  ] })
+  await settle()
+  await assertEmptyCatalog(f)
+  f.reply("/models", { data: [{ id: "gpt-test" }, { id: "gpt-test-fast" }, { id: "gpt-other" }] })
+  await settle()
+  assert.equal(f.ready(), true)
+  assert.equal(f.model("gpt-test-fast").modelID, "gpt-test-fast")
+  assert.equal(f.model("gpt-other-fast").settings.serviceTier, "fast")
+  assert.equal(f.model("gpt-other-priority").settings.serviceTier, "priority")
+})
+
+for (const [reason, data, status] of [
+  ["HTTP 503", {}, 503],
+  ["empty response", { data: [], models: [] }],
+  ["invalid entries", { data: [null, {}], models: [{ slug: " " }] }],
+  ["timeout", new DOMException("timeout", "TimeoutError")],
+]) {
+  for (const source of ["list", "manifest"]) {
+    test(`startup uses the other source on ${source} ${reason}`, async (t) => {
+      t.mock.method(console, "error", () => {})
+      const f = await fixture(t, { active: "a" })
+      f.reply("/models", source === "list" ? data : list, source === "list" ? status : 200)
+      await settle()
+      assert.equal(f.ready(), false)
+      await assertEmptyCatalog(f)
+      f.reply(manifestPath, source === "manifest" ? data : manifest, source === "manifest" ? status : 200)
+      await settle()
+      assert.equal(f.ready(), true)
+      assert.equal(f.model().limit.context, 872_000)
+      assert.equal(f.model("gpt-fallback").limit.context, 272_000)
+      assert.equal(!!f.model("gpt-test-fast"), source === "list")
+    })
+  }
+}
+
+test("after two failures recovery waits across ticks, then refresh removes delisted models immediately", async (t) => {
+  t.mock.method(console, "error", () => {})
+  const f = await fixture(t, { active: "a" })
+  f.reply(manifestPath, {}, 503)
+  f.reply("/models", {}, 503)
+  await settle()
+  assert.equal(f.ready(), true)
+  await assertEmptyCatalog(f)
+  t.mock.timers.tick(5000)
+  await settle()
+  f.reply("/models", list)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  await settle()
+  f.notify("a", "integration.updated")
+  await settle()
+  t.mock.timers.tick(5000)
+  await settle()
+  assert.equal(f.requests.length, 5)
+  await assertEmptyCatalog(f)
+  f.reply(manifestPath, manifest)
+  await settle()
+  assert.equal(f.reloads(), 1)
+  assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
+  t.mock.timers.tick(5000)
+  await settle()
+  f.reply("/models", { data: [{ id: "gpt-fallback" }] })
+  await settle()
+  assert.equal(f.model(), undefined)
+  assert.equal(f.model("gpt-test-fast"), undefined)
+  assert.ok(f.model("gpt-fallback"))
+})
+
+for (const [sources, listStatus, manifestStatus] of [
+  ["both sources", 200, 200],
+  ["only the new manifest", 503, 200],
+  ["only the new list", 200, 503],
+]) {
+  test(`a failed first reload rolls back to empty and retries with ${sources}`, async (t) => {
+    t.mock.method(console, "error", () => {})
+    const f = await fixture(t, { active: "a" })
+    f.reply("/models", { data: [{ id: "gpt-old" }] })
+    await settle()
+    f.failNextReload()
+    f.reply(manifestPath, manifest)
+    await settle()
+    assert.equal(f.ready(), true)
+    await assertEmptyCatalog(f, 1)
+    t.mock.timers.tick(5000)
+    await settle()
+    f.reply(manifestPath, manifest, manifestStatus)
+    await settle()
+    await assertEmptyCatalog(f, 1)
+    f.reply("/models", list, listStatus)
+    await settle()
+    assert.equal(f.model("gpt-old"), undefined)
+    assert.ok(f.model())
+    assert.equal(!!f.model("gpt-test-fast"), manifestStatus === 200)
+    assert.equal(f.reloads(), 2)
+  })
+}
+
+test("startup follows integration.updated even when the initial credential lookup finishes late", async (t) => {
+  const first = Promise.withResolvers()
+  const resolve = t.mock.fn(async () => ({ type: "key", key: "new" }))
+  resolve.mock.mockImplementationOnce(() => first.promise)
+  const f = await fixture(t, { active: "a", resolve })
+  assert.equal(f.requests.length, 0)
+  f.notify("a", "integration.updated")
+  await settle()
+  assert.equal(f.requests.length, 3)
+  assert.ok(f.requests.every((request) => request.authorization === "Bearer new"))
+  f.reply("/models", list)
+  await settle()
+  assert.equal(f.ready(), false)
+  f.reply(manifestPath, manifest)
+  await settle()
+  assert.equal(f.ready(), true)
+  first.resolve({ type: "key", key: "stale" })
+  await settle()
+  assert.equal(f.requests.length, 3)
+  assert.ok(f.model("gpt-test-fast"))
+})
+
+test("same-account startup events reuse discovery and a superseded lookup cannot release setup", async (t) => {
+  const first = Promise.withResolvers()
+  const resolve = t.mock.fn(async () => ({ type: "key", key: "key-a" }))
+  resolve.mock.mockImplementationOnce(() => first.promise)
+  const f = await fixture(t, { active: "a", resolve })
+  f.notify("a")
+  await settle()
+  f.reply("/models", list)
+  first.resolve({ type: "key", key: "key-a" })
+  await settle()
+  assert.equal(f.ready(), false)
+  f.notify("a", "credential.switched")
+  await settle()
+  f.notify("a", "integration.updated")
+  await settle()
+  assert.equal(f.ready(), false)
+  await assertEmptyCatalog(f)
+  assert.equal(resolve.mock.callCount(), 4)
+  assert.equal(f.requests.length, 3)
+  assert.ok(f.requests.every((request) => !request.signal.aborted))
+
+  const latest = Promise.withResolvers()
+  resolve.mock.mockImplementationOnce(() => latest.promise)
+  f.notify("a")
+  await settle()
+  f.reply(manifestPath, manifest)
+  await settle()
+  assert.equal(f.ready(), false)
+  latest.resolve({ type: "key", key: "key-a" })
+  await settle()
+  assert.equal(f.ready(), true)
+  assert.equal(f.requests.length, 3)
+  assert.ok(f.model("gpt-test-fast"))
+})
+
+test("switching cancels A before B's credential resolves and ignores stale active lookups", async (t) => {
+  const stale = Promise.withResolvers()
+  const pending = Promise.withResolvers()
+  const f = await fixture(t, {
+    active: "a",
+    resolve: (active) => active.id === "b" ? pending.promise : credential(active),
+  })
+  f.reply("/models", list)
+  f.getActive.mock.mockImplementationOnce(() => stale.promise)
+  f.notify("a", "integration.updated")
+  await settle()
+  await f.switchTo("b")
+  f.requests.find((request) => manifestPath(request.path)).reply(manifest)
+  await settle()
+  await assertEmptyCatalog(f)
+  assert.equal(f.provider().sourceConnection, undefined)
+  assert.ok(f.requests.every((request) => request.signal.aborted))
+  assert.equal(f.ready(), false)
+
+  pending.resolve({ type: "key", key: "key-b" })
+  await settle()
+  f.notify("b", "integration.updated")
+  await settle()
+  assert.equal(f.requests.length, 6)
+  f.reply("/models", list)
+  f.reply(manifestPath, manifest)
+  await settle()
+  stale.resolve(account("a"))
+  await settle()
+  assert.equal(f.ready(), true)
+  assert.deepEqual(f.provider().sourceConnection, account("b"))
+  assert.ok(f.model("gpt-test-fast"))
+  assert.equal((await f.images()).account, "imageModel/b")
+})
+
+test("startup waits for B even if clearing A fails while its publish is pending", async (t) => {
+  let expected
+  await t.test("clean startup on B", async (t) => {
+    const f = await fixture(t, { active: "b" })
+    f.reply("/models", list)
+    f.reply(manifestPath, manifest)
+    await settle()
+    assert.equal(f.ready(), true)
+    expected = f.provider()
+  })
+  const f = await fixture(t, { active: "a", storage: [["imageModel/a", "gpt-image-1"]] })
+  const pending = f.deferNextReload()
+  f.reply("/models", { data: [{ id: "gpt-a" }] })
+  f.reply(manifestPath, manifestLow)
+  await settle()
+  assert.ok(f.model("gpt-a"))
+  const old = [...f.requests]
+  t.mock.method(console, "error", () => {})
+  f.accounts.set("b", account("b"))
+  f.failNextReload()
+  await f.switchTo("b")
+  assert.ok(old.every((request) => request.signal.aborted))
+  assert.equal(f.ready(), false)
+  await assertEmptyCatalog(f, 2)
+  assert.deepEqual(f.provider().sourceConnection, account("b"))
+  assert.equal(f.requests.length, 6)
+  f.reply("/models", list)
+  await settle()
+  assert.equal(f.ready(), false)
+  await assertEmptyCatalog(f, 2)
+  const publishB = f.deferNextReload()
+  f.reply(manifestPath, manifest)
+  await settle()
+  assert.equal(f.ready(), false)
+  publishB.resolve()
+  await settle()
+  assert.equal(f.ready(), true)
+  assert.deepEqual(f.provider(), expected)
+  const reloads = f.reloads()
+  pending.resolve()
+  for (const request of old) {
+    if (!request.done) request.reply(manifestPath(request.path) ? manifestLow : { effective_rate_multiplier: 7 })
+  }
+  await settle()
+  assert.equal(f.reloads(), reloads)
+  assert.deepEqual(f.provider(), expected)
+})
+
+test("startup replaces discovery on key and URL changes and ends on disconnect", async (t) => {
+  let credential = { type: "key", key: "old" }
+  const f = await fixture(t, { active: "a", resolve: async () => credential })
+  f.reply("/models", list)
+  await settle()
+  credential = { type: "key", key: "new" }
+  f.notify("a")
+  await settle()
+  assert.ok(f.requests.slice(0, 3).every((request) => request.signal.aborted))
+  assert.equal(f.requests[3].authorization, "Bearer new")
+  assert.equal(f.model(), undefined)
+  credential.metadata = { baseURL: "https://new.test" }
+  f.notify("a", "integration.updated")
+  await settle()
+  assert.equal(f.requests.length, 9)
+  assert.ok(f.requests.slice(3, 6).every((request) => request.signal.aborted))
+  assert.equal(f.requests[6].url, "https://new.test/v1/models")
+  assert.equal(f.provider().info.settings.baseURL, "https://new.test/v1")
+  f.requests.find((request) => manifestPath(request.path)).reply(manifestLow)
+  f.reply(manifestPath, manifest)
+  await settle()
+  await assertEmptyCatalog(f)
+  assert.equal(f.ready(), false)
+  await f.switchTo(undefined)
+  assert.equal(f.ready(), true)
+  assert.ok(f.requests.every((request) => request.signal.aborted))
+  assert.deepEqual(f.provider().models, [])
+  assert.equal(f.provider().sourceConnection, undefined)
+})
+
+for (const missing of ["credential", "base URL"]) {
+  test(`startup needs no gateway requests with a missing ${missing}`, async (t) => {
+    t.mock.property(process, "env", {})
+    t.mock.method(console, "error", () => {})
+    const options = missing === "credential" ? { resolve: async () => undefined } : { baseURL: "" }
+    const f = await fixture(t, { active: "a", ...options })
+    assert.equal(f.ready(), true)
+    assert.equal(f.requests.length, 0)
+    assert.equal(f.provider().sourceConnection, undefined)
+  })
+}
+
+test("startup without an account completes immediately and cleanup stops background work", async (t) => {
+  const f = await fixture(t)
+  assert.equal(f.ready(), true)
+  assert.equal(f.requests.length, 0)
+  await f.switchTo("a")
+  f.dispose()
+  assert.ok(f.requests.every((request) => request.signal.aborted))
+  for (const request of f.requests) request.reply(manifestPath(request.path) ? manifest : list)
+  t.mock.timers.tick(5000)
+  await settle()
+  assert.equal(f.reloads(), 0)
+  assert.equal(f.requests.length, 3)
+  assert.equal(f.model(), undefined)
+})
+
 test("loads gateway metadata and restores capped context limits", async (t) => {
   const f = await fixture(t)
   await f.switchTo("a")
   f.reply("/models", list)
   await settle()
-  assert.equal(f.model("gpt-test").limit.context, 872_000)
-  assert.equal(f.model("gpt-fallback").limit.context, 272_000)
+  await assertEmptyCatalog(f)
 
   f.reply(manifestPath, manifest)
   f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
@@ -282,9 +665,7 @@ test("refresh keeps the last good catalog and picks up manifest changes", async 
 
   t.mock.timers.tick(5000)
   await setImmediate()
-  f.reply("/models", list)
   f.reply(manifestPath, manifestLow)
-  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
   await settle()
   assert.equal(f.model("gpt-test-fast"), undefined)
   assert.deepEqual(f.model("gpt-test").variants.map((variant) => variant.id), ["low"])
@@ -295,18 +676,21 @@ test("failed provider reload retries on the next publish", async (t) => {
   t.mock.method(console, "error", () => {})
   await f.switchTo("a")
   f.reply("/models", list)
+  f.reply(manifestPath, manifestLow)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
   await settle()
   const reloads = f.reloads()
+  t.mock.timers.tick(5000)
+  await setImmediate()
+  f.reply("/models", list)
+  await settle()
   f.failNextReload()
   f.reply(manifestPath, manifest)
   await settle()
   assert.equal(f.model("gpt-test-fast"), undefined)
+  assert.deepEqual(f.model().variants.map((variant) => variant.id), ["low"])
   assert.equal(f.reloads(), reloads + 1)
 
-  t.mock.timers.tick(5000)
-  await setImmediate()
-  f.reply("/models", list)
-  f.reply(manifestPath, manifest)
   f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
   await settle()
   assert.equal(f.model("gpt-test-fast").cost[0].input, 3)
@@ -318,6 +702,7 @@ test("account switch clears models while a publish reload is pending", async (t)
   const pending = f.deferNextReload()
   await f.switchTo("a")
   f.reply("/models", list)
+  f.reply(manifestPath, manifest)
   await settle()
   assert.equal(f.model().limit.context, 872_000)
   assert.equal(f.reloads(), 1)
@@ -338,11 +723,14 @@ test("accounts isolate aliases, image preferences and late responses", async (t)
   f.storage.set("imageModel", "gpt-image-1")
   await f.switchTo("a")
   f.reply("/models", list)
+  f.reply(manifestPath, manifestLow)
   await settle()
   const aPicker = await f.images()
   assert.equal(aPicker.current, "gpt-image-1")
   assert.equal(f.storage.get("imageModel/a"), "gpt-image-1")
 
+  t.mock.timers.tick(5000)
+  await settle()
   await f.switchTo("b")
   assert.equal(f.model(), undefined)
   assert.deepEqual(await f.images(), {
@@ -354,6 +742,7 @@ test("accounts isolate aliases, image preferences and late responses", async (t)
   assert.ok(aborted.length >= 2)
   for (const request of aborted) {
     if (request.path === "/sub2api/billing") request.reply({ effective_rate_multiplier: 5 })
+    else if (request.path === "/models") request.reply({ data: [{ id: "gpt-stale" }] })
     else request.reply(manifestLow)
   }
   f.reply("/models", list)
@@ -398,12 +787,20 @@ test("manifest waits for registry lookup while a missing billing endpoint is ign
   f.reply("/models", list)
   f.reply("/sub2api/billing", { error: "missing" }, 404)
   await settle()
-  assert.equal(f.model().cost[0].input, 2)
-  assert.equal(f.requests.some((request) => manifestPath(request.path)), false)
+  t.mock.timers.tick(5000)
+  await settle()
+  await assertEmptyCatalog(f)
+  assert.equal(f.requests.length, 2)
 
   registry.resolve(Response.json({ version: "0.180.1" }))
   await settle()
+  const pending = f.deferNextReload()
   f.reply(manifestPath, manifest)
+  await settle()
+  t.mock.timers.tick(5000)
+  await settle()
+  assert.equal(f.requests.length, 3)
+  pending.resolve()
   await settle()
   assert.equal(
     f.requests.some((request) => request.path === "/models?format=codex&client_version=0.180.1" && !request.signal?.aborted),

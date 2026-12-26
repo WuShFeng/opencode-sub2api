@@ -22,5 +22,9 @@ Alternatively, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode serv
 
 ## Choose a model
 
-- `/models` — Choose a chat model under `sub2api/`. Options like `max` and Fast appear once the gateway reports support.
+- `/models` — Choose a chat model under `sub2api/`.
 - `/image` — Open the image model picker directly, like `/model`. The plugin defaults to the newest available model and remembers your choice per account.
+
+At startup and when you connect or switch accounts, the plugin requests two sources in parallel. The gateway's model list determines which chat and image models are available. Its Codex manifest adds options like `max` and Fast. The catalog stays empty until both requests finish, then shows the combined result.
+
+If one source fails or returns no models, the plugin uses the other. If neither provides models, it tries again at the next scheduled refresh. Billing and models.dev metadata load in the background.

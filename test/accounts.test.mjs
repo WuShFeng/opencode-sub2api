@@ -1,5 +1,6 @@
 // Run with Node 24: npm run build && node --test
 import assert from "node:assert/strict"
+import { createHmac } from "node:crypto"
 import { setImmediate } from "node:timers/promises"
 import { test } from "node:test"
 import plugin from "../dist/index.js"
@@ -61,18 +62,18 @@ const credential = async ({ id }) => ({ type: "key", key: `key-${id}`, metadata:
 async function fixture(t, options = {}) {
   const accounts = new Map()
   let active = options.active
-  if (active) accounts.set(active, account(active))
+  if (active) accounts.set(active, options.connection ?? account(active))
   const getActive = t.mock.fn(async () => accounts.get(active))
   const requests = []
   const aliases = []
   const storage = new Map(options.storage)
   const handlers = {}
   const modelTransforms = []
-  let transform, send, cleanup, reloads = 0, reloadPlan
+  let transform, send, cleanup, reloads = 0, reloadPlan = options.reload
   const registry = options.registry ?? (() => Response.json({ version: "0.180.1" }))
   const modelsDev = options.modelsDev ?? (() => Response.json(devData))
-  t.mock.timers.enable({ apis: ["setInterval"] })
-  t.mock.method(globalThis, "fetch", async (url, init) => {
+  if (!options.restart) t.mock.timers.enable({ apis: ["setInterval"] })
+  const fetch = t.mock.method(globalThis, "fetch", async (url, init) => {
     if (url === "https://registry.npmjs.org/@openai%2Fcodex/latest") return registry()
     if (url.startsWith("https://models.dev/")) return modelsDev()
     const { promise, resolve, reject } = Promise.withResolvers()
@@ -92,8 +93,13 @@ async function fixture(t, options = {}) {
     requests.push(request)
     return promise
   })
+  const store = {
+    get: async (key) => storage.get(key),
+    set: async (key, value) => { storage.set(key, JSON.parse(JSON.stringify(value))) },
+    remove: async (key) => { storage.delete(key) },
+  }
   const setup = plugin.setup({
-    options: { baseURL: options.baseURL ?? gateway, refreshMs: 5000 },
+    options: { baseURL: options.baseURL ?? gateway, refreshMs: 5000, ...options.config },
     integration: {
       transform: (fn) => fn({ update() {}, method: { update() {} } }),
       get: async () => ({ data: { connections: [...accounts.values()] } }),
@@ -108,7 +114,7 @@ async function fixture(t, options = {}) {
         return { events: { emit: async (_, alias) => { aliases.push(alias) } } }
       },
     },
-    storage: { get: (key) => storage.get(key), set: (key, value) => storage.set(key, value), remove: (key) => storage.delete(key) },
+    storage: options.store?.(store) ?? store,
     provider: {
       transform: (fn) => { transform = fn },
       reload() {
@@ -132,8 +138,11 @@ async function fixture(t, options = {}) {
     },
   }).then((dispose) => { cleanup = dispose })
   const dispose = () => {
-    cleanup?.()
+    if (!cleanup) return
+    const done = cleanup()
     cleanup = undefined
+    fetch.mock.restore()
+    return done
   }
   t.after(dispose)
   if (active) await setImmediate()
@@ -149,6 +158,10 @@ async function fixture(t, options = {}) {
   }
   return {
     accounts, aliases, getActive, notify, storage, requests, provider, dispose,
+    async restart(options = {}) {
+      await dispose()
+      return fixture(t, { active: "a", storage: JSON.parse(JSON.stringify([...storage])), ...options, restart: true })
+    },
     ready: () => !!cleanup,
     reloads: () => reloads,
     failNextReload() { reloadPlan = () => Promise.reject(new Error("reload failed")) },
@@ -221,6 +234,455 @@ async function assertEmptyCatalog(f, reloads = 0) {
   assert.equal((await f.selectImage("gpt-image-1", "imageModel/a")).type, "unavailable")
   assert.equal(f.reloads(), reloads)
 }
+
+const catalogs = (f) => [...f.storage].filter(([key]) => key.startsWith("modelCatalog/"))
+async function populate(f, listed = list, tiers = manifest) {
+  f.reply("/models", listed)
+  f.reply(manifestPath, tiers)
+  f.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+  await settle()
+  assert.equal(f.ready(), true)
+  return f.provider()
+}
+
+test("a restart restores the complete catalog before any network response", async (t) => {
+  const f = await fixture(t, { active: "a" })
+  const expected = await populate(f, { data: [...list.data, { id: "gemini-demo" }, { id: "claude-only" }] })
+  const pending = Promise.withResolvers()
+  const connection = { ...account("a"), label: "Renamed" }
+  const warm = await f.restart({ connection, registry: () => pending.promise, modelsDev: () => pending.promise })
+  assert.equal(warm.ready(), true)
+  assert.equal(warm.reloads(), 1)
+  assert.deepEqual(warm.provider(), { ...expected, sourceConnection: connection })
+  assert.equal(warm.model("gpt-test-fast").cost[0].input, 3)
+  assert.equal(warm.model("gemini-demo").settings.baseURL, "https://example.test/v1beta")
+  assert.equal((await warm.images()).current, "gpt-image-2")
+  assert.equal(warm.requests.length, 2)
+  assert.equal(catalogs(warm).length, 1)
+})
+
+test("restore waits for the current credential and its reload, even across duplicate events", async (t) => {
+  const f = await fixture(t, { active: "a" })
+  await populate(f)
+  const auth = Promise.withResolvers()
+  const reload = Promise.withResolvers()
+  const reads = []
+  const warm = await f.restart({
+    resolve: () => auth.promise,
+    reload: () => reload.promise,
+    store: (s) => ({ ...s, get(key) { reads.push(key); return s.get(key) } }),
+  })
+  assert.equal(reads.length, 0)
+  await assertEmptyCatalog(warm)
+  auth.resolve(await credential(account("a")))
+  await settle()
+  warm.notify("a", "integration.updated")
+  await settle()
+  assert.equal(reads.filter((key) => key.startsWith("modelCatalog/")).length, 1)
+  assert.equal(warm.reloads(), 1)
+  assert.equal(warm.ready(), false)
+  reload.resolve()
+  await settle()
+  assert.equal(warm.ready(), true)
+  assert.equal(warm.requests.length, 3)
+})
+
+test("the cache binds the resolved account, credential, URL and normalized model options", async (t) => {
+  const f = await fixture(t, { active: "a" })
+  await populate(f)
+  let next = f
+  for (const changed of [
+    { active: "b", resolve: async () => credential(account("a")) },
+    { resolve: async () => ({ type: "key", key: "rotated" }) },
+    { resolve: async () => ({ type: "key", key: "key-a", metadata: { baseURL: "https://other.test" } }) },
+    { config: { efforts: false } },
+    { config: { imageModels: [] } },
+    { connection: { type: "env", name: "a" }, resolve: async () => credential(account("a")) },
+  ]) {
+    next = await next.restart(changed)
+    await assertEmptyCatalog(next)
+    assert.equal(next.ready(), false)
+    await next.switchTo(undefined)
+  }
+  const config = { efforts: [" max ", "max"], imageModels: ["gpt-image-1", "gpt-image-2", "gpt-image-1"] }
+  const cold = await next.restart({ config })
+  await populate(cold)
+  assert.equal(catalogs(cold).length, 1)
+  cold.storage.set("imageModel/a", "gpt-image-1")
+  const warm = await cold.restart({
+    baseURL: "https://example.test/",
+    config: { efforts: ["max"], imageModels: ["gpt-image-1", "gpt-image-2"], refreshMs: 10000 },
+  })
+  assert.equal(warm.ready(), true)
+  assert.deepEqual(warm.model().variants.map(({ id }) => id), ["max"])
+  assert.equal((await warm.images()).current, "gpt-image-1")
+})
+
+test("environment names and resolved OAuth access tokens isolate restored catalogs", async (t) => {
+  const env = (name, access) => ({ connection: { type: "env", name }, resolve: async () => ({ type: "oauth", access }) })
+  const initial = env("SUB2API_API_KEY", "private-token")
+  const f = await fixture(t, { active: "a", ...initial })
+  const expected = await populate(f)
+  const warm = await f.restart(initial)
+  assert.deepEqual(warm.provider(), expected)
+  const rotated = await warm.restart(env("SUB2API_API_KEY", "different-token"))
+  await assertEmptyCatalog(rotated)
+  await rotated.switchTo(undefined)
+  const other = await rotated.restart(env("OTHER_KEY", "private-token"))
+  await assertEmptyCatalog(other)
+  await populate(other)
+  assert.equal(catalogs(other).length, 2)
+  assert.doesNotMatch(JSON.stringify(catalogs(other)), /private-token|SUB2API_API_KEY|OTHER_KEY/)
+})
+
+test("only allowlisted inputs and numeric metadata survive a JSON round trip", async (t) => {
+  const extra = { headers: { Authorization: "Bearer key-a" }, settings: { baseURL: gateway }, body: "private", package: "private" }
+  const f = await fixture(t, {
+    active: "a",
+    modelsDev: () => Response.json({ models: { "gpt-test": { ...devData.models["gpt-test"], ...extra } } }),
+  })
+  const expected = await populate(f, { data: [
+    { ...list.data[0], ...extra, display_name: "GPT demo" }, { id: "gemini-test" },
+    { id: "paint", type: "image", release_date: "2025-08-03" },
+  ] }, { models: [{ ...manifest.models[0], ...extra, input_modalities: ["text", "image/png"] }] })
+  assert.doesNotMatch(JSON.stringify(catalogs(f)), /key-a|private|example\.test|https?:|settings|headers|Authorization|Bearer|package|body/)
+  const warm = await f.restart()
+  assert.deepEqual(warm.provider(), expected)
+  assert.equal(warm.model("paint").time.released, Date.parse("2025-08-03"))
+  await populate(warm, { data: [{ id: "gpt-test", name: `Bearer key-a at ${gateway}` }] })
+  assert.equal(catalogs(warm).length, 0)
+})
+
+test("corrupt records are cold misses, including signed but invalid source and price data", async (t) => {
+  let f = await fixture(t, { active: "a" })
+  await populate(f)
+  const [[key, valid]] = catalogs(f)
+  const malformed = [
+    { ...valid, version: 2 }, { ...valid, mac: "bad" }, { ...valid, data: valid.data + " " },
+  ]
+  for (const mutate of [
+    (v) => { v.listed = [] },
+    (v) => { v.manifest = [] },
+    (v) => { v.listed.push(v.listed[0]) },
+    (v) => { v.manifest[0][1].service_tiers.push({ id: "priority" }) },
+    (v) => { v.manifest[0][1].service_tiers = [{ id: 1 }] },
+    (v) => { v.listed[0][1].settings = { baseURL: "https://wrong.test" } },
+    (v) => { v.listed[0][1].context_window = -10 },
+    (v) => { v.costs[0][1][0][0] = -1 },
+    (v) => { v.costs[0][1][1][4] = 0 },
+    (v) => { v.released[0][1] = "now" },
+    (v) => { v.costs.push(["injected", []]) },
+  ]) {
+    const payload = JSON.parse(valid.data)
+    mutate(payload)
+    const data = JSON.stringify(payload)
+    const mac = createHmac("sha256", "key-a").update(JSON.stringify([1, key, gateway, null, null, data])).digest("hex")
+    malformed.push({ version: 1, data, mac })
+  }
+  for (const row of malformed) {
+    f = await f.restart({ storage: [[key, row]] })
+    assert.equal(f.ready(), false)
+    await assertEmptyCatalog(f)
+    await f.switchTo(undefined)
+  }
+})
+
+for (const first of ["list", "manifest"]) {
+  test(`a warm ${first}-first refresh publishes additions and Fast removal together and persists them`, async (t) => {
+    const f = await fixture(t, { active: "a" })
+    const before = await populate(f)
+    const warm = await f.restart()
+    const updated = { data: [{ id: "gpt-test" }, { id: "gpt-new" }, { id: "gpt-image-1" }] }
+    const send = (source) => source === "list" ? warm.reply("/models", updated) : warm.reply(manifestPath, manifestLow)
+    warm.reply("/sub2api/billing", { effective_rate_multiplier: 2 })
+    send(first)
+    await settle()
+    warm.notify("a", "integration.updated")
+    await settle()
+    t.mock.timers.tick(5000)
+    await settle()
+    assert.deepEqual(warm.provider(), before)
+    assert.equal(warm.reloads(), 1)
+    assert.equal(warm.requests.length, 3)
+    send(first === "list" ? "manifest" : "list")
+    await settle()
+    assert.deepEqual(warm.provider().models.map(({ id }) => id), ["gpt-test", "gpt-new", "gpt-image-1"])
+    assert.equal(warm.model().cost[0].input, 4)
+    const third = await warm.restart()
+    assert.equal(third.ready(), true)
+    assert.deepEqual(third.provider(), warm.provider())
+    await populate(third, updated, manifestLow)
+    assert.equal(third.model().cost[0].input, 3)
+  })
+}
+
+test("warm refresh keeps both sources on failure and merges a valid replacement for either source", async (t) => {
+  t.mock.method(console, "error", () => {})
+  const f = await fixture(t, { active: "a" })
+  const expected = await populate(f)
+  const warmed = await f.restart()
+  warmed.reply("/models", new DOMException("timeout", "TimeoutError"))
+  warmed.reply(manifestPath, {}, 503)
+  warmed.reply("/sub2api/billing", { effective_rate_multiplier: 7 })
+  await settle()
+  assert.deepEqual(warmed.provider(), expected)
+  assert.deepEqual(catalogs(warmed), catalogs(f))
+  const partial = await warmed.restart()
+  partial.reply("/models", { data: [null, {}] })
+  partial.reply(manifestPath, manifestLow)
+  await settle()
+  assert.equal(partial.model("gpt-test-fast"), undefined)
+  assert.ok(partial.model("gpt-image-1"))
+  const changed = await partial.restart()
+  assert.deepEqual(changed.provider(), partial.provider())
+  changed.reply("/models", { data: [{ id: "gpt-test" }, { id: "claude-new" }] })
+  changed.reply(manifestPath, { models: [] })
+  await settle()
+  assert.ok(changed.model("claude-new"))
+  assert.deepEqual(changed.model().variants.map(({ id }) => id), ["low"])
+  assert.deepEqual((await changed.restart()).provider(), changed.provider())
+})
+
+test("a semantic no-op avoids reload and failed updates never replace the restored record", async (t) => {
+  t.mock.method(console, "error", () => {})
+  const f = await fixture(t, { active: "a" })
+  const expected = await populate(f)
+  const warm = await f.restart()
+  await populate(warm)
+  assert.equal(warm.reloads(), 1)
+  t.mock.timers.tick(5000)
+  await settle()
+  warm.reply("/models", list)
+  await settle()
+  warm.failNextReload()
+  warm.reply(manifestPath, manifestLow)
+  await settle()
+  assert.deepEqual(warm.provider(), expected)
+  assert.deepEqual(catalogs(warm), catalogs(f))
+  assert.deepEqual((await warm.restart()).provider(), expected)
+})
+
+for (const [reason, data, status] of [
+  ["failed", {}, 503],
+  ["empty", { data: [] }, 200],
+  ["invalid", { data: [null, { id: " " }] }, 200],
+]) {
+  test(`Fast survives a failed reload and a subsequent outage (${reason} list)`, async (t) => {
+    t.mock.method(console, "error", () => {})
+    const f = await fixture(t, { active: "a" })
+    const expected = await populate(f)
+    const warm = await f.restart()
+    warm.reply("/models", list)
+    warm.reply("/sub2api/billing", { effective_rate_multiplier: 1.5 })
+    await settle()
+    warm.failNextReload()
+    warm.reply(manifestPath, manifestLow)
+    await settle()
+    assert.equal(warm.reloads(), 2)
+    assert.deepEqual(warm.provider(), expected)
+    assert.deepEqual(catalogs(warm), catalogs(f))
+
+    t.mock.timers.tick(5000)
+    await settle()
+    warm.reply("/models", data, status)
+    warm.reply(manifestPath, {}, 503)
+    warm.reply("/sub2api/billing", {}, 503)
+    await settle()
+    assert.equal(warm.reloads(), 2)
+    assert.deepEqual(warm.provider(), expected)
+    assert.deepEqual(catalogs(warm), catalogs(f))
+    assert.deepEqual((await warm.restart()).provider(), expected)
+  })
+}
+
+test("a catalog can be cached before pricing and updated when metadata arrives", async (t) => {
+  const metadata = Promise.withResolvers()
+  const modelsDev = () => metadata.promise.then(() => Response.json(devData))
+  const f = await fixture(t, { active: "a", modelsDev })
+  await populate(f)
+  const warm = await f.restart({ modelsDev })
+  assert.deepEqual(warm.model("gpt-test-fast").cost, [])
+  await populate(warm)
+  metadata.resolve()
+  await settle()
+  assert.equal(warm.model("gpt-test-fast").cost[0].input, 3)
+  const third = await warm.restart()
+  assert.deepEqual(third.provider(), warm.provider())
+})
+
+test("a slow metadata refresh preserves the public image release date ahead of gateway timestamps", async (t) => {
+  const f = await fixture(t, { active: "a" })
+  const listed = { data: [list.data[0], { id: "gpt-image-2", created: "2025-01-01" }] }
+  const expected = await populate(f, listed)
+  const warm = await f.restart({ modelsDev: () => new Promise(() => {}) })
+  await populate(warm, listed)
+  assert.equal(warm.model("gpt-image-2").time.released, Date.parse("2026-02-01"))
+  assert.deepEqual(warm.provider(), expected)
+  assert.equal(warm.reloads(), 1)
+})
+
+test("cache read and restore reload failures fall back to a full cold start", async (t) => {
+  const fail = async () => { throw new Error("private storage details") }
+  const errors = t.mock.method(console, "error", () => {})
+  let f = await fixture(t, { active: "a" })
+  await populate(f)
+  for (const [options, reloads] of [
+    [{ store: (s) => ({ ...s, get: (key) => key.startsWith("modelCatalog/") ? fail() : s.get(key) }) }, 0],
+    [{ reload: fail }, 1],
+  ]) {
+    f = await f.restart(options)
+    assert.equal(f.ready(), false)
+    f.reply("/models", list)
+    await settle()
+    await assertEmptyCatalog(f, reloads)
+    f.reply(manifestPath, manifest)
+    await settle()
+    assert.equal(f.ready(), true)
+    assert.ok(f.model("gpt-test-fast"))
+  }
+  assert.equal(errors.mock.callCount(), 0)
+})
+
+test("storage write and removal failures do not roll back models or expose errors", async (t) => {
+  const fail = async () => { throw new Error("private storage details") }
+  const errors = t.mock.method(console, "error", () => {})
+  const f = await fixture(t, {
+    active: "a",
+    store: (s) => ({ ...s, set: fail, remove: (key) => key.startsWith("modelCatalog/") ? fail() : s.remove(key) }),
+  })
+  await populate(f)
+  assert.ok(f.model("gpt-test-fast"))
+  assert.equal(catalogs(f).length, 0)
+  f.accounts.delete("a")
+  f.notify("a")
+  await settle()
+  await assertEmptyCatalog(f, f.reloads())
+  await f.dispose()
+  assert.equal(errors.mock.callCount(), 0)
+})
+
+test("a failed catalog deletion invalidates the old record when storage still accepts writes", async (t) => {
+  const f = await fixture(t, { active: "a", store: (s) => ({ ...s, async remove(key) {
+    if (key.startsWith("modelCatalog/")) throw new Error("remove failed")
+    await s.remove(key)
+  } }) })
+  await populate(f)
+  f.accounts.delete("a")
+  f.notify("a")
+  await settle()
+  const next = await f.restart()
+  await assertEmptyCatalog(next)
+  assert.equal(next.ready(), false)
+})
+
+test("a late cache read cannot replace B or a newer discovery after switching back to A", async (t) => {
+  const f = await fixture(t, { active: "a" })
+  const a = await populate(f)
+  const [[slot]] = catalogs(f)
+  await f.switchTo("b")
+  const b = await populate(f, { data: [{ id: "gpt-b" }] }, manifestLow)
+  const gate = Promise.withResolvers()
+  let blocked = true
+  const warm = await f.restart({ store: (s) => ({ ...s, async get(key) {
+    const value = await s.get(key)
+    if (key === slot && blocked) {
+      blocked = false
+      await gate.promise
+    }
+    return value
+  } }) })
+  assert.equal(warm.ready(), false)
+  assert.equal(warm.requests.length, 0)
+  await warm.switchTo("b")
+  assert.equal(warm.ready(), true)
+  assert.deepEqual(warm.provider(), b)
+  const cancelled = [...warm.requests]
+  await warm.switchTo("a")
+  assert.deepEqual(warm.provider(), a)
+  await populate(warm, list, manifestLow)
+  const updated = warm.provider()
+  assert.equal(warm.model("gpt-test-fast"), undefined)
+  gate.resolve()
+  for (const request of cancelled) request.reply(manifestPath(request.path) ? manifest : list)
+  await settle()
+  assert.deepEqual(warm.provider(), updated)
+  assert.equal(warm.requests.length, 6)
+  assert.deepEqual((await warm.restart()).provider(), updated)
+})
+
+test("writes capture the published pair, stay ordered and drain during cleanup", async (t) => {
+  const gate = Promise.withResolvers()
+  const writes = []
+  const f = await fixture(t, {
+    active: "a",
+    modelsDev: () => Response.json({ models: {} }),
+    store: (s) => ({
+      ...s,
+      async set(key, row) {
+        writes.push(JSON.parse(row.data))
+        await gate.promise
+        await s.set(key, row)
+      },
+    }),
+  })
+  await populate(f)
+  t.mock.timers.tick(5000)
+  await settle()
+  const reload = f.deferNextReload()
+  f.reply(manifestPath, manifestLow)
+  await settle()
+  f.reply("/models", { data: [{ id: "gpt-new" }] })
+  await settle()
+  reload.resolve()
+  await settle()
+  assert.ok(f.model("gpt-new"))
+  assert.equal(writes.length, 1)
+  let done = false
+  const closed = f.dispose().then(() => { done = true })
+  await settle()
+  assert.equal(done, false)
+  gate.resolve()
+  await closed
+  assert.deepEqual(writes.map((r) => [r.listed[0][0], r.manifest[0][1].service_tiers.length]), [
+    ["gpt-test", 1], ["gpt-test", 0], ["gpt-new", 0],
+  ])
+  assert.deepEqual((await f.restart()).provider(), f.provider())
+})
+
+test("credential deletion follows accepted writes and cannot resurrect A or delay B", async (t) => {
+  const gate = Promise.withResolvers()
+  let first
+  const f = await fixture(t, { active: "a", storage: [["imageModel/a", "gpt-image-1"]], store: (s) => ({
+    ...s,
+    async set(key, value) {
+      first ??= key
+      if (key === first) await gate.promise
+      await s.set(key, value)
+    },
+  }) })
+  await populate(f)
+  t.mock.timers.tick(5000)
+  await settle()
+  f.reply(manifestPath, manifestLow)
+  await settle()
+  const late = f.requests.find((r) => !r.done && r.path === "/models")
+  await f.switchTo("b")
+  const expected = await populate(f, { data: [{ id: "gpt-b" }] }, manifestLow)
+  assert.equal(catalogs(f).length, 1)
+  f.accounts.delete("a")
+  f.notify("a")
+  await settle()
+  gate.resolve()
+  late.reply(list)
+  await settle()
+  assert.equal(f.storage.has("imageModel/a"), false)
+  assert.equal(f.storage.has(first), false)
+  assert.equal(catalogs(f).length, 1)
+  const warm = await f.restart({ active: "b" })
+  assert.deepEqual(warm.provider(), expected)
+  await warm.switchTo("a")
+  await assertEmptyCatalog(warm, 2)
+})
 
 test("list-first startup waits for the Codex version, manifest and merged reload, but not metadata", async (t) => {
   const registry = Promise.withResolvers()
@@ -319,6 +781,7 @@ for (const [reason, data, status] of [
       assert.equal(f.model().limit.context, 872_000)
       assert.equal(f.model("gpt-fallback").limit.context, 272_000)
       assert.equal(!!f.model("gpt-test-fast"), source === "list")
+      assert.equal(catalogs(f).length, 0)
     })
   }
 }
@@ -331,6 +794,7 @@ test("after two failures recovery waits across ticks, then refresh removes delis
   await settle()
   assert.equal(f.ready(), true)
   await assertEmptyCatalog(f)
+  assert.equal(catalogs(f).length, 0)
   t.mock.timers.tick(5000)
   await settle()
   f.reply("/models", list)
@@ -370,6 +834,7 @@ for (const [sources, listStatus, manifestStatus] of [
     await settle()
     assert.equal(f.ready(), true)
     await assertEmptyCatalog(f, 1)
+    assert.equal(catalogs(f).length, 0)
     t.mock.timers.tick(5000)
     await settle()
     f.reply(manifestPath, manifest, manifestStatus)
@@ -776,7 +1241,7 @@ test("accounts isolate aliases, image preferences and late responses", async (t)
   f.accounts.delete("a")
   f.notify("a")
   await settle()
-  assert.deepEqual([...f.storage.entries()], [["imageModel/b", "gpt-image-1"]])
+  assert.deepEqual([...f.storage].filter(([key]) => key.startsWith("imageModel")), [["imageModel/b", "gpt-image-1"]])
 })
 
 test("manifest waits for registry lookup while a missing billing endpoint is ignored", async (t) => {

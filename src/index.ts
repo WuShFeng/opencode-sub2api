@@ -1,5 +1,6 @@
 import { Integration, Model, Plugin, Provider } from "@opencode/plugin"
 import { accountUpdates, imagePreferenceKey } from "./accounts.js"
+import { createCatalogCache, type RestoredCatalog } from "./catalog.js"
 import { createCodexVersion } from "./codex.js"
 import { sub2apiRpc } from "./rpc.js"
 
@@ -198,6 +199,26 @@ function effortVariants(efforts: readonly string[], protocol: Protocol): Model.I
 
 function modelLabel(item?: RemoteModel) {
   return trimmed(item?.display_name) || trimmed(item?.name)
+}
+
+function catalogModel(id: string, item: RemoteModel, manifest: boolean) {
+  const date = (value: unknown) => {
+    const ms = firstTimestamp(value)
+    return ms ? new Date(ms).toISOString() : undefined
+  }
+  return {
+    name: modelLabel(item) || undefined,
+    owned_by: item.owned_by == null ? undefined : trimmed(item.owned_by),
+    type: isRemoteImageModel(id, item) ? "image" : undefined,
+    release_date: date(item.release_date),
+    created: date(item.created),
+    created_at: date(item.created_at),
+    context_window: firstPositive(item.context_window),
+    max_context_window: firstPositive(item.max_context_window),
+    supported_reasoning_levels: manifest ? manifestEfforts(item.supported_reasoning_levels) : undefined,
+    input_modalities: manifest && Array.isArray(item.input_modalities) ? uniqueStrings(item.input_modalities) : undefined,
+    service_tiers: manifest ? manifestServiceTiers(item.service_tiers) : undefined,
+  }
 }
 
 function recordValue(value: unknown): Record<string, unknown> | undefined {
@@ -401,6 +422,7 @@ export default Plugin.define({
     const integrationID = Integration.ID.make(PROVIDER_ID)
     const loadModelDevProvider = createModelDevProviderLoader()
     const codexVersion = createCodexVersion()
+    const catalogs = createCatalogCache(ctx.storage, catalogModel)
 
     await ctx.integration.transform((editor) => {
       const alias = { type: "string", key: "accountAlias", title: "Account alias (optional)", required: false } as const
@@ -481,6 +503,8 @@ export default Plugin.define({
       manifest: Map<string, RemoteModel>,
       rateMultiplier: number | undefined,
       catalog: (id: string) => ModelCatalog | undefined,
+      releases: RestoredCatalog["released"],
+      restoredCosts?: RestoredCatalog["costs"],
     ) => {
       const detectedImages = new Set<string>()
       for (const entries of [listed, manifest]) {
@@ -500,8 +524,10 @@ export default Plugin.define({
       const buildImage = (id: string): Model.Info => {
         const item = listed.get(id)
         const info = manifest.get(id)
-        const released = firstTimestamp(
-          ...metadata(id).map((model) => model?.release_date),
+        // Preserve models.dev precedence while a fresh metadata lookup is in flight.
+        const publicDate = firstTimestamp(...metadata(id).map((model) => model?.release_date))
+        if (publicDate) releases.set(id, publicDate)
+        const released = releases.get(id) || firstTimestamp(
           item?.release_date,
           info?.release_date,
           item?.created,
@@ -533,7 +559,7 @@ export default Plugin.define({
       for (const id of chatModels) {
         const entries = metadata(id)
         const costs = (modelID: string, tier?: string) => {
-          const current = previous.get(modelID)?.cost
+          const current = previous.get(modelID)?.cost ?? restoredCosts?.get(modelID)
           if (rateMultiplier === undefined && current?.length) return current
           for (const entry of entries) {
             const prices = modelDevCosts(entry?.cost, rateMultiplier ?? 1, tier)
@@ -664,7 +690,7 @@ export default Plugin.define({
         return { model }
       },
     })
-    const updateAccount = await accountUpdates(ctx, integrationID, (alias) => rpc.events.emit("alias", alias))
+    const updateAccount = await accountUpdates(ctx, integrationID, (alias) => rpc.events.emit("alias", alias), catalogs.remove)
 
     const resolveCredential = async (active: NonNullable<ActiveConnection>) => {
       const credential = await ctx.integration.connection.resolve(active).catch((error) => {
@@ -679,7 +705,8 @@ export default Plugin.define({
     }
 
     // Slow requests can span refresh ticks, but never account switches.
-    const discovery = (apiKey: string, baseURL: string) => {
+    const discovery = (active: NonNullable<ActiveConnection>, apiKey: string, baseURL: string) => {
+      const cache = catalogs.open(active, apiKey, baseURL, effortOverride, imageOverride)
       const controller = new AbortController()
       const { signal } = controller
       const pending = new Set<string>()
@@ -707,19 +734,31 @@ export default Plugin.define({
         manifest: new Map<string, RemoteModel>(),
         rate: undefined as number | undefined,
         catalogs: new Map<string, ModelCatalog>(),
+        releases: new Map<string, number>(),
       }
       let publishQueue: Promise<void> = Promise.resolve()
       let publishScheduled = false
-      let firstRound: "loading" | "publishing" | undefined
+      let firstRound: "restoring" | "loading" | "publishing" | undefined = "restoring"
+      let hasRemote = false
 
-      const publish = async () => {
-        if (signal.aborted || firstRound === "loading") return
+      const publish = async (restored?: RestoredCatalog) => {
+        if (signal.aborted || firstRound === "loading" || (!restored && !hasRemote)) return
         const listed = state.listed ?? new Map<string, RemoteModel>()
         if (!listed.size && !state.manifest.size) return
-        const models = buildModels(baseURL, listed, state.manifest, state.rate, catalog)
+        const releases = restored?.released ?? state.releases
+        const models = buildModels(
+          baseURL, listed, state.manifest, state.rate, restored ? () => undefined : catalog, releases, restored?.costs,
+        )
         if (signal.aborted) return
+        // Freeze this publication before reload yields. Rebuilding also checks the
+        // exact whitelist, normalized sources and derived IDs of a stored record.
+        const snapshot = cache.snapshot(listed, state.manifest, models, releases)
+        if (restored && snapshot?.data !== restored.data) return
         const signature = JSON.stringify(models)
-        if (signature === lastSignature) return
+        if (signature === lastSignature) {
+          if (!restored) cache.save(snapshot)
+          return
+        }
         const previousChat = chat
         const previousImages = images
         const previousSignature = lastSignature
@@ -736,6 +775,8 @@ export default Plugin.define({
           lastSignature = previousSignature
           throw error
         }
+        if (restored) state.releases = releases
+        else cache.save(snapshot)
       }
 
       const schedulePublish = () => {
@@ -752,13 +793,13 @@ export default Plugin.define({
         return publishQueue
       }
 
-      const request = async <T>(key: string, fetchData: () => Promise<T>, apply: (value: T) => void) => {
+      const request = async <T>(key: string, fetchData: () => Promise<T>, apply: (value: T) => boolean | void) => {
         if (pending.has(key) || signal.aborted) return
         pending.add(key)
         try {
           const value = await fetchData()
           if (signal.aborted) return
-          apply(value)
+          if (apply(value) === false) return
           if (firstRound !== "loading") await schedulePublish()
         } catch (error) {
           if (!signal.aborted) console.error(`[${PLUGIN_ID}] ${key} unavailable:`, error)
@@ -797,21 +838,24 @@ export default Plugin.define({
       }
 
       const storeModels = (source: "listed" | "manifest") => (models?: Map<string, RemoteModel>) => {
-        if (!models) return
+        // Ignored responses must not retry a previously rolled-back publication.
+        if (!models?.size) return false
         // Start metadata lookups from the first response without exposing a partial catalog.
-        if (!state.listed?.size && !state.manifest.size) {
+        if (!hasRemote) {
           for (const [id, model] of models) {
             for (const key of modelDevProviderIDs(id, model.owned_by)) catalog(key)
           }
         }
+        hasRemote = true
         state[source] = models
       }
 
-      const start = async () => {
+      const start = async (initial = false) => {
         if (firstRound || pending.has("/models")) return
+        if (initial || !lastSignature) firstRound = "loading"
         if (!lastSignature) {
           // Only carry inventory across refreshes after a successful publish.
-          firstRound = "loading"
+          hasRemote = false
           state.listed = undefined
           state.manifest.clear()
         }
@@ -821,7 +865,7 @@ export default Plugin.define({
         void request("/sub2api/billing", () => get("/sub2api/billing", timeoutSignal()), (value) => {
           state.rate = priceNumber(recordValue(value)?.effective_rate_multiplier)
         })
-        // Until a catalog is published, keep ticks out of this pair and its reload.
+        // Even after a cache hit, keep ticks out of the first network pair and its reload.
         // Later refreshes can publish either source as soon as it arrives.
         if (!firstRound) return
         await Promise.all([list, manifest])
@@ -830,7 +874,24 @@ export default Plugin.define({
         await schedulePublish()
         firstRound = undefined
       }
-      return { apiKey, ready: start(), start, cancel: () => controller.abort() }
+      const initialize = async () => {
+        const restored = await cache.read(signal)
+        if (signal.aborted) return
+        if (restored) {
+          state.listed = restored.listed
+          state.manifest = restored.manifest
+          try {
+            await publish(restored)
+          } catch {
+            // A failed restore rolls back to empty; wait for a normal cold start.
+          }
+        }
+        if (signal.aborted) return
+        firstRound = undefined
+        const refresh = start(true)
+        if (!lastSignature) await refresh
+      }
+      return { apiKey, ready: initialize(), start, cancel: () => controller.abort() }
     }
 
     let current: ReturnType<typeof discovery> | undefined
@@ -864,7 +925,7 @@ export default Plugin.define({
         const active = await ctx.integration.connection.active(integrationID)
         if (!isCurrent()) return
         // Revoke the old account before waiting for the new credential.
-        if (connection && (!active || preferenceKey(active) !== preferenceKey(connection))) {
+        if (connection && (active?.type !== connection.type || preferenceKey(active) !== preferenceKey(connection))) {
           await clearDiscovery()
           if (!isCurrent()) return
         }
@@ -896,7 +957,7 @@ export default Plugin.define({
         preferredImageModel = preferred
         connection = active
         providerURL = baseURL
-        current = discovery(apiKey, baseURL)
+        current = discovery(active, apiKey, baseURL)
       } catch (error) {
         if (!disposed) console.error(`[${PLUGIN_ID}] failed to refresh models:`, error)
       } finally {
@@ -938,6 +999,7 @@ export default Plugin.define({
       current?.cancel()
       controller.abort()
       clearInterval(timer)
+      return catalogs.close()
     }
   },
 })

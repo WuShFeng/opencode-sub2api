@@ -8,6 +8,7 @@ export async function accountUpdates(
   ctx: Plugin.Context,
   integrationID: string,
   emitAlias: (alias: Alias) => Promise<void>,
+  removeCatalog: (credentialID: string) => Promise<void>,
 ) {
   const credentials = async () => {
     const { data } = await ctx.integration.get({ integrationID })
@@ -19,7 +20,7 @@ export async function accountUpdates(
     const account = (await credentials()).find((item) => item.id === credentialID)
     if (!account) {
       known.delete(credentialID)
-      await ctx.storage.remove(imagePreferenceKey(credentialID))
+      await Promise.all([removeCatalog(credentialID), ctx.storage.remove(imagePreferenceKey(credentialID))])
       return
     }
     if (known.has(credentialID)) return

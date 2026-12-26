@@ -25,6 +25,8 @@ Alternatively, set `SUB2API_BASE_URL` and `SUB2API_API_KEY` on the OpenCode serv
 - `/models` — Choose a chat model under `sub2api/`.
 - `/image` — Open the image model picker directly, like `/model`. The plugin defaults to the newest available model and remembers your choice per account.
 
-At startup and when you connect or switch accounts, the plugin requests two sources in parallel. The gateway's model list determines which chat and image models are available. Its Codex manifest adds options like `max` and Fast. The catalog stays empty until both requests finish, then shows the combined result.
+At startup or after an account switch, the plugin first checks the active account, credential and gateway URL. If they match a saved catalog and the model options are unchanged, it immediately restores that account's last complete catalog and refreshes it in the background. Changing the key, token or gateway URL invalidates the match.
 
-If one source fails or returns no models, the plugin uses the other. If neither provides models, it tries again at the next scheduled refresh. Billing and models.dev metadata load in the background.
+The gateway's model list determines which chat and image models are available. Its Codex manifest adds options like `max` and Fast. The plugin requests both in parallel and waits for both to finish before showing the first update. Without a matching cache, the catalog stays empty until then.
+
+If either source fails or returns no models, the plugin keeps its last valid data if available and uses the other source. A first load with just one source is never saved as a complete catalog. The plugin retries at the next scheduled refresh. Cached models may be out of date; the gateway decides which requests are allowed. Billing and models.dev metadata load in the background.
